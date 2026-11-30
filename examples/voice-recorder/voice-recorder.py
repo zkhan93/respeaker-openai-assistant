@@ -132,7 +132,14 @@ def handle_event(
     event = json.loads(payload)
     event_type = event["type"]
 
-    if event_type == "voice_activity_started":
+    # The Rust core publishes voice edges from two detectors: "recorder" (the
+    # gate that decides which audio goes on the wire) and "vad" (the dictation
+    # segmenter). Only the recorder gate lines up with the audio frames, so
+    # follow that one. The Python broadcaster sent no "source" at all.
+    if event.get("source") not in (None, "recorder") and event_type.startswith("voice_"):
+        return state, frames, 0.0
+
+    if event_type in ("voice_activity_started", "voice_started"):
         if state == RecorderState.IDLE:
             # Drain the pre-buffer so the recording includes audio from
             # before the voice activity event fired.
@@ -145,7 +152,7 @@ def handle_event(
             print("[REC] Voice resumed during hold -- continuing")
             return RecorderState.RECORDING, frames, 0.0
 
-    elif event_type == "voice_activity_stopped":
+    elif event_type in ("voice_activity_stopped", "voice_stopped"):
         if state == RecorderState.RECORDING:
             print(f"[REC] Voice stopped -- holding {hold_seconds}s...")
             return RecorderState.HOLDING, frames, time.monotonic()
