@@ -166,7 +166,7 @@ impl Consumer for ZmqEvents {
 fn to_wire(event: &Event) -> Value {
     let ts = iso_now();
     match event {
-        Event::Triggered { source } => json!({
+        Event::Triggered { source, .. } => json!({
             "type": "hotword_detected",
             "ts": ts,
             // `hotword` is what the existing Pi consumers read; `source` is
@@ -251,6 +251,26 @@ fn to_wire(event: &Event) -> Value {
             "started_at": started_at,
             "ended_at": ended_at,
         }),
+        Event::Direction {
+            azimuth,
+            confidence,
+            trigger,
+            settled,
+            started_at,
+            ended_at,
+        } => json!({
+            "type": "direction", "ts": ts,
+            "azimuth": (azimuth * 10.0).round() / 10.0,
+            "confidence": (confidence * 100.0).round() / 100.0,
+            "trigger": trigger,
+            // The same value under the name every other event uses
+            // (AD-7): a consumer filtering on `source` can tell the
+            // wake-word bearing from the running ones.
+            "source": trigger,
+            "settled": settled,
+            "started_at": started_at,
+            "ended_at": ended_at,
+        }),
     }
 }
 
@@ -265,6 +285,7 @@ mod tests {
         // reacting.
         let triggered = to_wire(&Event::Triggered {
             source: "hotkey".into(),
+            frame: None,
         });
         assert_eq!(triggered["type"], "hotword_detected");
         assert_eq!(triggered["hotword"], "hotkey");
@@ -309,6 +330,7 @@ mod tests {
         // key rather than special-casing `hotword`.
         let triggered = to_wire(&Event::Triggered {
             source: "hotkey".into(),
+            frame: None,
         });
         assert_eq!(triggered["source"], "hotkey");
         // …and the Pi's original field is still there beside it.
@@ -327,11 +349,33 @@ mod tests {
     }
 
     #[test]
+    fn direction_carries_its_bearing_rounded() {
+        let wire = to_wire(&Event::Direction {
+            azimuth: 89.6412,
+            confidence: 0.67321,
+            trigger: "hotword",
+            settled: true,
+            started_at: 1.2,
+            ended_at: 2.24,
+        });
+        assert_eq!(wire["type"], "direction");
+        assert_eq!(wire["azimuth"], 89.6);
+        assert_eq!(wire["confidence"], 0.67);
+        assert_eq!(wire["trigger"], "hotword");
+        assert_eq!(wire["source"], "hotword");
+        assert_eq!(wire["settled"], true);
+        assert_eq!(wire["ended_at"], 2.24);
+    }
+
+    #[test]
     fn every_event_carries_a_timestamp() {
         // A consumer writing to disk needs one on every message, not on
         // the ones we happened to think of.
         for event in [
-            Event::Triggered { source: "x".into() },
+            Event::Triggered {
+                source: "x".into(),
+                frame: None,
+            },
             Event::VoiceActivity {
                 started: true,
                 source: "x".into(),

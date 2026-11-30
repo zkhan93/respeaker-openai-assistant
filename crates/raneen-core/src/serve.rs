@@ -7,6 +7,10 @@
 //!                         ├──> segment cursor  ──> Stt ──> EventBus
 //!                         └──> (recorder cursor, when it exists)
 //!
+//!   spatial socket ──> AudioBus (N channels) ──> direction cursor ──> EventBus
+//!                      (only with --spatial-socket; the mono path above
+//!                       is identical either way)
+//!
 //!   EventBus ──┬──> ProtocolConsumer   (stdout JSON — the host)
 //!              ├──> (DiskRecorder      — always-on logging)
 //!              └──> (ZmqBroadcaster    — the Pi's external consumers)
@@ -42,7 +46,7 @@
 
 use std::io::{BufRead, Read};
 use std::os::unix::net::UnixStream;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -56,6 +60,8 @@ use crate::hotword::WakeWordTracker;
 use crate::pipeline::vad::{Transition, VoiceActivityTracker};
 use crate::pipeline::{Policy, TriggerMode};
 use crate::protocol::EventWriter;
+use crate::spatial::consumer::{DirectionTracker, HotwordListener};
+use crate::spatial::geometry::Geometry;
 use crate::stt::{self, Stt, SttSpec, TranscriptSink, Transcription, TurnId};
 
 /// How long a cursor waits before looping to re-check shutdown.
@@ -97,6 +103,21 @@ impl Consumer for ProtocolConsumer {
                 speaker,
                 name.as_deref(),
                 *score,
+                *settled,
+                *started_at,
+                *ended_at,
+            ),
+            Event::Direction {
+                azimuth,
+                confidence,
+                trigger,
+                settled,
+                started_at,
+                ended_at,
+            } => self.writer.direction(
+                *azimuth,
+                *confidence,
+                trigger,
                 *settled,
                 *started_at,
                 *ended_at,
@@ -214,11 +235,18 @@ impl TranscriptSink for EventSink {
     }
 }
 
+/// Every channel of a mic array, on a second socket (DIRECTION-SPEC §4.1).
+pub struct SpatialInput {
+    pub socket: PathBuf,
+    pub geometry: Geometry,
+}
+
 pub fn run(
     spec: &SttSpec,
     socket_path: &Path,
     policy: Policy,
     zmq_endpoint: Option<&str>,
+    spatial: Option<SpatialInput>,
 ) -> Result<(), String> {
     let writer = Arc::new(EventWriter::new());
 
@@ -261,6 +289,26 @@ pub fn run(
     let stream = UnixStream::connect(socket_path)
         .map_err(|e| format!("could not connect to {}: {e}", socket_path.display()))?;
 
+    // The spatial socket, connected now for the same reason the mono one
+    // is: a shell that said it would send every channel and then did not
+    // listen is a startup error, not a helper that never reports a
+    // direction and looks as though nobody spoke.
+    let spatial = match spatial {
+        Some(input) => {
+            let stream = UnixStream::connect(&input.socket).map_err(|e| {
+                format!(
+                    "could not connect to the spatial socket {}: {e}",
+                    input.socket.display()
+                )
+            })?;
+            let bus = AudioBus::new(crate::bus::audio_bus::DEFAULT_CAPACITY);
+            // Before ingest, by the rule below.
+            let cursor = bus.create_reader();
+            Some((input.geometry, stream, bus, cursor))
+        }
+        None => None,
+    };
+
     let running = Arc::new(AtomicBool::new(true));
 
     // **Every cursor is created before ingest starts**, and none of them
@@ -292,9 +340,49 @@ pub fn run(
         let running = Arc::clone(&running);
         std::thread::Builder::new()
             .name("audio:ingest".into())
-            .spawn(move || ingest(stream, bus, running))
+            .spawn(move || ingest(stream, FrameBuffer::default(), bus, running, "audio"))
             .map_err(|e| format!("could not spawn the ingest thread: {e}"))?;
     }
+
+    // Spatial socket -> its own AudioBus -> the direction consumer.
+    //
+    // **The same AudioBus, not a new type.** A frame is an `Arc<[i16]>` of
+    // whatever length, so 80 ms of four interleaved channels is just a
+    // longer frame; only the re-blocking needs telling the width. Its own
+    // ring means a direction thread that falls behind loses spatial
+    // frames and nothing else — the mono path cannot be back-pressured by
+    // it (§4.1).
+    let ready_spatial = spatial
+        .as_ref()
+        .map(|(geometry, ..)| crate::protocol::Spatial {
+            channels: geometry.channels(),
+            geometry: geometry.id.clone(),
+        });
+    let direction = match spatial {
+        Some((geometry, stream, spatial_bus, cursor)) => {
+            {
+                let spatial_bus = Arc::clone(&spatial_bus);
+                let running = Arc::clone(&running);
+                let frames = FrameBuffer::interleaved(geometry.channels());
+                std::thread::Builder::new()
+                    .name("spatial:ingest".into())
+                    .spawn(move || ingest(stream, frames, spatial_bus, running, "spatial audio"))
+                    .map_err(|e| format!("could not spawn the spatial ingest thread: {e}"))?;
+            }
+            // Subscribed now, so no wake word is missed; the thread itself
+            // starts after `ready` (below), so nothing it says can reach
+            // the host before the handshake does.
+            let (hotword_tx, hotword_rx) = std::sync::mpsc::channel();
+            events.subscribe(Box::new(HotwordListener::new(hotword_tx)));
+            let tracker = DirectionTracker::new(
+                geometry,
+                crate::pipeline::vad::build(policy.detector),
+                policy.silence_frames,
+            );
+            Some((cursor, tracker, hotword_rx))
+        }
+        None => None,
+    };
 
     // Level metering, on its own cursor. Falling behind here costs a
     // stuttered meter and nothing else.
@@ -479,7 +567,32 @@ pub fn run(
             .map_err(|e| format!("could not spawn the segment thread: {e}"))?
     };
 
-    writer.ready(stt.name(), &model_label);
+    writer.ready(stt.name(), &model_label, ready_spatial.as_ref());
+
+    // After `ready`, which is the first line a host may see. Its cursor
+    // has existed since before ingest, so starting late loses no audio —
+    // the frames wait in the ring.
+    let direction = match direction {
+        Some((mut cursor, tracker, hotword_rx)) => {
+            let events = Arc::clone(&events);
+            let running = Arc::clone(&running);
+            Some(
+                std::thread::Builder::new()
+                    .name("spatial:direction".into())
+                    .spawn(move || {
+                        crate::spatial::consumer::run(
+                            &mut cursor,
+                            tracker,
+                            events,
+                            running,
+                            hotword_rx,
+                        )
+                    })
+                    .map_err(|e| format!("could not spawn the direction thread: {e}"))?,
+            )
+        }
+        None => None,
+    };
 
     // Commands on the main thread. EOF means Raneen died, and honouring
     // it is the whole reason AD-15 chose a pipe over a socket.
@@ -513,6 +626,11 @@ pub fn run(
     }
     if let Some(recorder) = recorder {
         let _ = recorder.join();
+    }
+    if let Some(direction) = direction {
+        // Before the event bus drains, so a settled bearing for speech
+        // that was still going on reaches the consumers.
+        let _ = direction.join();
     }
     stt.finish();
     events.shutdown();
@@ -657,6 +775,7 @@ fn set_armed(turn: &Mutex<Turn>, events: &EventBus, armed: bool) {
     if armed {
         events.publish(Event::Triggered {
             source: "hotkey".into(),
+            frame: None,
         });
     }
     events.publish(Event::VoiceActivity {
@@ -679,9 +798,14 @@ fn set_armed(turn: &Mutex<Turn>, events: &EventBus, armed: bool) {
     }
 }
 
-/// Drain the socket into the bus. Deliberately the only thing it does.
-fn ingest(mut stream: UnixStream, bus: Arc<AudioBus>, running: Arc<AtomicBool>) {
-    let mut frames = FrameBuffer::default();
+/// Drain a socket into a bus. Deliberately the only thing it does.
+fn ingest(
+    mut stream: UnixStream,
+    mut frames: FrameBuffer,
+    bus: Arc<AudioBus>,
+    running: Arc<AtomicBool>,
+    what: &str,
+) {
     let mut chunk = vec![0u8; audio::CHUNK_BYTES * 4];
 
     while running.load(Ordering::Relaxed) {
@@ -689,7 +813,7 @@ fn ingest(mut stream: UnixStream, bus: Arc<AudioBus>, running: Arc<AtomicBool>) 
             Ok(0) => break, // the host closed the socket
             Ok(n) => n,
             Err(e) => {
-                eprintln!("audio socket read failed: {e}");
+                eprintln!("{what} socket read failed: {e}");
                 break;
             }
         };
@@ -697,7 +821,7 @@ fn ingest(mut stream: UnixStream, bus: Arc<AudioBus>, running: Arc<AtomicBool>) 
             bus.publish(Frame::from(frame.into_boxed_slice()));
         }
     }
-    eprintln!("audio stream ended");
+    eprintln!("{what} stream ended");
 }
 
 /// Decide when turns open and close, and feed the engine.
@@ -811,6 +935,8 @@ fn segment(
             // `hey_jarvis` from the hotkey.
             events.publish(Event::Triggered {
                 source: name.clone(),
+                // The frame just scored: the cursor has moved past it.
+                frame: Some(cursor.position().saturating_sub(1)),
             });
         }
 
@@ -857,6 +983,7 @@ fn segment(
             if policy.mode != TriggerMode::WakeWord {
                 events.publish(Event::Triggered {
                     source: open_source.clone().unwrap_or_else(|| "vad".into()),
+                    frame: None,
                 });
             }
             if policy.mode != TriggerMode::Hold {

@@ -41,7 +41,13 @@ use std::thread::JoinHandle;
 pub enum Event {
     /// A turn was requested. `source` distinguishes wake word from
     /// hotkey from VAD — AD-7's field, carried over unchanged.
-    Triggered { source: String },
+    ///
+    /// `frame` is the audio frame (0-based, since ingest began) a wake
+    /// word fired on, `None` for a key or the VAD. Consumers on other
+    /// cursors run at their own pace, so "now" means a different frame to
+    /// each of them; this says which audio the word was in. Not on the
+    /// wire — the direction consumer uses it to look back at the word.
+    Triggered { source: String, frame: Option<u64> },
     /// Speech started or stopped. `source` says which publisher decided,
     /// which is what AD-12's `boundary_source` filters on.
     VoiceActivity {
@@ -101,6 +107,31 @@ pub enum Event {
         /// The end of the most recent speech frame in that run, same
         /// clock. Equal to `started_at` plus the run's length including
         /// its internal pauses.
+        ended_at: f64,
+    },
+    /// Where a sound came from, for a shell that sends spatial audio.
+    ///
+    /// **A separate event, not a field on `Triggered`**: the wake word
+    /// fires on the segmenter thread, and holding it until the direction
+    /// is computed would delay every consumer of the wake word for the
+    /// sake of one. So `Triggered` goes out as it always has and this
+    /// follows within a frame (docs/DIRECTION-SPEC.md §4.3).
+    Direction {
+        /// Degrees in `[0, 360)`: the geometry file's frame, from +x
+        /// towards +y, less its `forward_deg`.
+        azimuth: f64,
+        /// `0..=1`. Below ~0.3 it is a room answering, not a person.
+        confidence: f64,
+        /// `"hotword"` — computed over the wake word; `"voice"` — a
+        /// running estimate while somebody keeps talking.
+        trigger: &'static str,
+        /// The last estimate for a stretch of speech, as in
+        /// `SpeakerIdentified`. Always true for `"hotword"`: one word,
+        /// one answer.
+        settled: bool,
+        /// The audio the estimate covers, in seconds since ingest began —
+        /// the same clock `SpeakerIdentified` uses.
+        started_at: f64,
         ended_at: f64,
     },
 }

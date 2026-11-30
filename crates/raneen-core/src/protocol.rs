@@ -42,8 +42,11 @@ impl EventWriter {
         let _ = out.flush();
     }
 
-    pub fn ready(&self, engine: &str, model: &str) {
-        self.send(json!({
+    /// `spatial` is present only when the shell is sending every channel
+    /// of an array, so a host can tell from the handshake alone whether
+    /// `direction` events are coming.
+    pub fn ready(&self, engine: &str, model: &str, spatial: Option<&Spatial>) {
+        let mut ready = json!({
             "event": "ready",
             "engine": engine,
             "model": model,
@@ -55,7 +58,15 @@ impl EventWriter {
                 "chunk_size": crate::audio::CHUNK_SAMPLES,
             },
             "capture": "host",
-        }));
+        });
+        if let Some(spatial) = spatial {
+            ready["spatial"] = json!({
+                "channels": spatial.channels,
+                "sample_rate": crate::audio::SAMPLE_RATE,
+                "geometry": spatial.geometry,
+            });
+        }
+        self.send(ready);
     }
 
     pub fn state(&self, pattern: &str) {
@@ -111,6 +122,28 @@ impl EventWriter {
         }));
     }
 
+    /// Where a sound came from. Additive and optional, like `speaker`,
+    /// and only ever sent when `ready` carried `spatial`.
+    pub fn direction(
+        &self,
+        azimuth: f64,
+        confidence: f64,
+        trigger: &str,
+        settled: bool,
+        started_at: f64,
+        ended_at: f64,
+    ) {
+        self.send(json!({
+            "event": "direction",
+            "azimuth": round(azimuth, 1),
+            "confidence": round(confidence, 2),
+            "trigger": trigger,
+            "settled": settled,
+            "started_at": started_at,
+            "ended_at": ended_at,
+        }));
+    }
+
     /// The known speakers, in reply to `{"cmd":"speakers"}`.
     pub fn speakers(&self, profiles: &[crate::bus::event_bus::SpeakerSummary]) {
         let listed: Vec<serde_json::Value> = profiles
@@ -141,6 +174,21 @@ impl EventWriter {
     pub fn bye(&self) {
         self.send(json!({"event": "bye"}));
     }
+}
+
+/// What `ready.spatial` reports.
+pub struct Spatial {
+    pub channels: usize,
+    /// The geometry file's `id`, so a log says which array was declared.
+    pub geometry: String,
+}
+
+/// Rounded for the wire: a tenth of a degree is already finer than the
+/// array can resolve, and fifteen digits of it reads as precision that
+/// does not exist.
+fn round(value: f64, places: i32) -> f64 {
+    let scale = 10f64.powi(places);
+    (value * scale).round() / scale
 }
 
 impl Default for EventWriter {

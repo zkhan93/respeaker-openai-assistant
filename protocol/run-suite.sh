@@ -265,6 +265,34 @@ if [ -n "$HELPER_VAD" ]; then
   # Port 9 is discard: nothing will ever answer. The sentence must still
   # come back, because a bundled model means a dead network costs accuracy
   # and not the words the user just said.
+  # Direction (DIRECTION-SPEC). The fixtures are wake-word.wav arriving
+  # from a known bearing on the measured ReSpeaker geometry; mono is their
+  # channel 0, sent in lockstep. The stand-in STT keeps these free of a
+  # whisper model — what is under test is the second socket and the event.
+  GEOMETRY="$REPO/packages/voice-assistant/config/mic-arrays/respeaker-4mic.json"
+  SPATIAL_FLAGS="--spatial-socket {spatial_socket} --mic-geometry $GEOMETRY"
+  if [ -f "$WAKE_DIR/alexa_v0.1.onnx" ]; then
+    for AZ in 90 225; do
+      run "direction · the wake word's bearing, from ${AZ}°" \
+        --spatial-wav "$FIXTURES/direction-$AZ.wav" --settle 4 --no-arm \
+        --helper "$BIN serve --audio-socket {socket} $SPATIAL_FLAGS \
+                  --stt-url http://127.0.0.1:$PORT/v1 --stt-fallback none \
+                  --trigger wakeword --wake-word $WAKE_DIR/alexa_v0.1.onnx" \
+        --require-spatial --expect-azimuth "$AZ" --expect-direction-trigger hotword \
+        --expect-transcripts 1
+    done
+  else
+    echo "── direction · the wake word's bearing"
+    echo "  SKIPPED — run ./tools/fetch-wakeword-models.sh"
+    skipped=$((skipped + 1))
+  fi
+  run "direction · running bearings while someone talks, no wake word" \
+    --spatial-wav "$FIXTURES/direction-225.wav" --settle 4 --no-arm \
+    --helper "$BIN serve --audio-socket {socket} $SPATIAL_FLAGS \
+              --stt-url http://127.0.0.1:$PORT/v1 --stt-fallback none --trigger vad" \
+    --require-spatial --expect-azimuth 225 --expect-direction-trigger voice \
+    --expect-transcripts 1
+
   run "remote · a dead endpoint falls back to the local model" \
     --wav "$FIXTURES/spike.wav" --settle 8 "${MODEL_ARG[@]}" \
     --helper "$BIN serve {model} --audio-socket {socket} \

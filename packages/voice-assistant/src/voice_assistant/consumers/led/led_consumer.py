@@ -41,7 +41,7 @@ class LedConsumer:
 
     PIXELS_N = 12
 
-    VALID_PATTERNS = {"off", "think", "speak", "wakeup", "listen"}
+    VALID_PATTERNS = {"off", "think", "speak", "wakeup", "listen", "point"}
 
     def __init__(
         self,
@@ -132,6 +132,9 @@ class LedConsumer:
             self._wakeup(direction)
         elif pattern == "listen":
             self._listen()
+        elif pattern == "point":
+            direction = kwargs.get("direction", 0)
+            self._point(direction)
 
     def _wakeup(self, direction=0):
         if not self.enabled or not self.pattern:
@@ -139,6 +142,15 @@ class LedConsumer:
 
         def f():
             self.pattern.wakeup(direction)
+
+        self._put(f)
+
+    def _point(self, direction=0):
+        if not self.enabled or not self.pattern:
+            return
+
+        def f():
+            self.pattern.point(direction)
 
         self._put(f)
 

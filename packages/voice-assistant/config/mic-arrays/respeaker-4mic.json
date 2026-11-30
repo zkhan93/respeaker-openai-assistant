@@ -1,0 +1,24 @@
+{
+  "id": "respeaker-4mic",
+  "mics": [
+    [
+      -0.02874,
+      -0.02874
+    ],
+    [
+      0.02874,
+      -0.02874
+    ],
+    [
+      0.02874,
+      0.02874
+    ],
+    [
+      -0.02874,
+      0.02874
+    ]
+  ],
+  "forward_deg": 0,
+  "speed_of_sound": 343.0,
+  "notes": "Mic spacing measured on pi-bot 2026-11-28 (tools/analyze-clap-test.py): corners of a 57.5 mm square (81.3 mm diagonal, Seeed's figure; the fit agrees to 0.8 us rms). Channel positions measured 2026-11-29 by tapping each mic hole (tools/mic-tap-test.py), which needs no room acoustics: ch0 at 225 deg (between LED 7 and 8; the mic the user calls mic 1), ch1 at 315 deg (LED 10-11), ch2 at 45 deg (LED 1-2), ch3 at 135 deg (LED 4-5). Frame: +x points at LED 0, +y at LED 3, so LED k sits at k*30 deg; seen from above, LED index runs clockwise. The 2026-11-28 layout, inferred from speech near a wall, was this one mirrored (y negated). forward_deg is relative to LED 0 until the HAT is mounted."
+}

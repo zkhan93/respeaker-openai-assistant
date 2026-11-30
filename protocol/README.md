@@ -19,6 +19,7 @@ microphone and the UI; the helper turns sound into text.
 ```
 shell ──── commands (newline JSON, stdin) ────▶ helper
 shell ──── PCM16 frames (AF_UNIX socket) ────▶ helper
+shell ──── N-channel PCM16 (2nd socket) ─────▶ helper   optional — "Spatial audio"
 shell ◀─── events   (newline JSON, stdout) ──── helper
 shell ◀─── diagnostics (stderr) ──────────────  helper
 ```
@@ -51,7 +52,7 @@ lifecycle guarantee a pipe buys and a socket does not.
 
 | Event | Fields |
 | --- | --- |
-| `ready` | `engine`, `model`, `sample_rate`, `audio{sample_rate,channels,sample_width,chunk_size}`, `capture` = `"host"` \| `"helper"` |
+| `ready` | `engine`, `model`, `sample_rate`, `audio{sample_rate,channels,sample_width,chunk_size}`, `capture` = `"host"` \| `"helper"`, `spatial{channels,sample_rate,geometry}` *only when direction is on* |
 | `state` | `pattern` — `armed` \| `listen` \| `think` \| `disarmed` \| `off` \| `error` |
 | `partial` | `text` — provisional, revised by later partials, superseded by `transcript` |
 | `transcript` | `text` |
@@ -59,6 +60,7 @@ lifecycle guarantee a pipe buys and a socket does not.
 | `error` | `message` |
 | `speaker_identified` | `speaker`, `name` (nullable), `score`, `settled`, `started_at`, `ended_at` |
 | `speakers` | `speakers[]` of `{id, name, samples, clip}` |
+| `direction` | `azimuth`, `confidence`, `trigger` = `"hotword"` \| `"voice"`, `settled`, `started_at`, `ended_at` |
 | `pong` | `armed` |
 | `bye` | — sent last |
 
@@ -144,6 +146,26 @@ they started, including pauses shorter than `--speaker-gap`. So `started_at`
 answers "when did this person start talking", which is the question, and it
 moves backwards through a conversation only when somebody new begins.
 
+**`direction` is additive and optional**, like `partial` and
+`speaker_identified`, and exists only when the shell sent spatial audio (below)
+— `ready.spatial` says so at the handshake, so a host knows whether to expect
+it. It is where the sound came from, not what to do about it: the LED ring
+points, a robot turns, and neither is the helper's business.
+
+* `azimuth` — degrees in `[0, 360)`, in the geometry file's frame (from +x
+  towards +y), less its `forward_deg`. So 0 is "forward" on whatever the
+  array is mounted on; for the ReSpeaker file, 0 is LED 0 and LED *k* is at
+  *k*·30°. Planar arrays only: no elevation.
+* `confidence` — `0`–`1`, how sharp the correlation peak was. **Below ~0.3,
+  ignore it** — that is a room answering, not a person.
+* `trigger: "hotword"` — computed over the wake word, published *after*
+  `hotword_detected` (a few ms) rather than as a field on it, so direction
+  never delays the wake word for anyone. `trigger: "voice"` — running
+  estimates while someone keeps talking, for a consumer that tracks.
+* `settled` — `true` on the last estimate for a stretch of speech, as in
+  `speaker_identified`. `started_at` / `ended_at` — the audio the estimate
+  covers, in the same seconds-of-audio clock as `speaker_identified`.
+
 `clip` is a **local filesystem path** to a few seconds of WAV: the audio that
 created that profile. It exists so a human can hear a voice and put a name to
 it, because `speaker_3 · 4 recordings` identifies nobody. It is `null` when
@@ -172,6 +194,41 @@ Transport choices that look equivalent and are not:
 A frame straddling two socket reads is normal. Re-blocking to exactly 1280
 samples is the helper's job.
 
+### Spatial audio — optional
+
+A shell whose microphone is an **array** can also send every channel, so the
+helper can say where speech came from (`direction`). Design and the reasons
+for it: [DIRECTION-SPEC.md](../docs/DIRECTION-SPEC.md).
+
+```
+helper serve … --audio-socket A --spatial-socket B --mic-geometry array.json
+```
+
+- **The mono socket does not change**, byte for byte. Spatial audio is an
+  extra observation on a second socket, never a replacement: a helper
+  without direction, or a shell without an array, behaves exactly as before.
+- **PCM16 · 16 kHz · N channels interleaved**, N and the channel order
+  coming from the geometry file. Same 80 ms frames (1280 samples × N), same
+  re-blocking rule. 16 kHz was measured to be enough (DIRECTION-SPEC §8.1).
+- **Sample-aligned with the mono socket.** The shell writes both from the
+  same capture buffer — mono is normally channel 0 — so frame *n* on one is
+  frame *n* on the other. The helper pairs them **by frame count, never by
+  arrival time**.
+- **Never back-pressures the mono path.** If spatial processing falls
+  behind, it drops spatial frames; transcription must not notice.
+- **Geometry is the shell's data, not the helper's knowledge** — mic
+  positions depend on the board *and how it is mounted*:
+
+  ```json
+  {"id": "respeaker-4mic",
+   "mics": [[-0.02874, 0.02874], [0.02874, 0.02874], [0.02874, -0.02874], [-0.02874, -0.02874]],
+   "forward_deg": 0, "speed_of_sound": 343.0}
+  ```
+
+  `mics` in metres, in channel order; unknown keys (such as `notes`) are
+  ignored. The measured ReSpeaker file is
+  `packages/voice-assistant/config/mic-arrays/respeaker-4mic.json`.
+
 ---
 
 ## The harness
@@ -194,6 +251,18 @@ python3 protocol/conform.py --wav protocol/fixtures/spike.wav --quiet --settle 8
 `{socket}` and `{model}` are substituted. Exit status is 0 when the turn
 completed: `ready`, at least one transcript, levels seen, and a clean exit.
 
+Direction is checked the same way: `--spatial-wav` serves a multichannel
+fixture on `{spatial_socket}` in lockstep with the mono socket (which gets its
+channel 0), and `--expect-azimuth` judges the `direction` events. A helper
+whose `ready` has no `spatial` is reported as skipped, unless
+`--require-spatial` makes that a failure.
+
+```bash
+python3 protocol/conform.py --spatial-wav protocol/fixtures/direction-225.wav \
+  --no-arm --expect-azimuth 225 --helper "… --audio-socket {socket} \
+  --spatial-socket {spatial_socket} --mic-geometry …/respeaker-4mic.json"
+```
+
 It has already earned its keep — on its first run against both helpers it caught
 the Python one missing the first ~320 ms of a stream while its pipeline warmed up,
 which no single-implementation test could have surfaced.
@@ -211,22 +280,31 @@ which no single-implementation test could have surfaced.
 | `speaker-a.wav`, `speaker-b.wav` | One utterance each, same words, different synthetic voices. Feed the identifier without the protocol. |
 | `wake-word.wav` | "alexa" then a sentence. The wake word opens the turn and the **VAD closes it**, so one transcript proves both halves of AD-12's split boundary. **Its speech starts at sample 0, deliberately** — no lead-in, because that is what caught the segment cursor being created after the ingest thread and losing the first two frames of every run. Any leading silence hides that bug. |
 
+| `direction-90.wav`, `direction-225.wav` | `wake-word.wav` arriving from exactly 90° / 225°, as 4 channels on the measured ReSpeaker geometry, 25° above the board. **Generated**, by `tools/make-direction-fixture.py` — a recording cannot know its own azimuth to better than ±20°. Carries the board's measured noise: common-mode above 4 kHz, which drags an estimator that does not band-limit to 0 delay (half the frames, measured). 90° faces an edge of the square, 225° a mic; together they catch a swapped or mirrored channel order. Channel 0 is the mono stream. |
+
 Committed as WAVs rather than generated, because `say` is macOS-only and its
 output varies by installed voice — a fixture that differs per machine cannot pin
 a regression.
 
-All fixtures are 16 kHz mono PCM16, matching the contract exactly.
+All fixtures are 16 kHz PCM16, matching the contract exactly — mono, except
+the `direction-*` ones, which are what the spatial socket carries. Those two
+are generated deterministically (seeded noise), and
+`make-direction-fixture.py --check` confirms the committed bytes still match
+a fresh render, so they cannot drift the way `say` output would.
 
 ---
 
 ## Stand-in services — `doubles/`
 
-Two fake servers, so the remote and streaming engines are testable with **no
-network, no API key and no GPU box** — which is what lets them run in CI.
+Fake servers, so the remote and streaming engines are testable with **no
+network, no API key and no GPU box** — which is what lets them run in CI —
+and a fake helper, so the harness itself is tested before any core implements
+what it checks.
 
 | | Speaks | Checks |
 | --- | --- | --- |
 | `doubles/fake-stt-server.py` | `POST /v1/audio/transcriptions` | multipart framing, WAV container, declared sample rate, that no key is demanded |
+| `doubles/fake-spatial-helper.py` | the helper side of the spatial socket | that conform.py sends both sockets in lockstep and that spatial channel 0 equals mono, byte for byte. It reports whatever azimuth it is told — it tests the harness, not direction |
 | `doubles/fake-realtime-server.py` | OpenAI Realtime over WebSocket | upgrade handshake, `session.update` (including `turn_detection: null`), base64 PCM16 appends, commit — then answers with deltas so `partial` gets exercised |
 
 Both are stdlib only. `fake-realtime-server.py` implements just enough of

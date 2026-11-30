@@ -16,6 +16,15 @@ See README.md in this directory for the contract being checked.
 
 `{socket}` and `{model}` are substituted into the command.
 
+**Direction (optional, docs/DIRECTION-SPEC.md).** `--spatial-wav` takes a
+multichannel fixture (tools/make-direction-fixture.py) and serves it on a
+second socket, `{spatial_socket}`, in lockstep with the mono socket — which
+gets channel 0 of the same file, so the two are sample-aligned by
+construction, as a real shell's are. `--expect-azimuth` then checks the
+`direction` events. A helper whose `ready` has no `spatial` field does not
+offer direction, and the check is skipped (reported, not silent) unless
+`--require-spatial` says it must.
+
 Exit status is 0 when the turn completed: `ready`, at least one
 transcript, levels seen, and a clean exit. `--expect-transcripts N` and
 `--expect-text SUBSTRING` turn it from a smoke test into a regression
@@ -24,6 +33,7 @@ test, which is what CI runs.
 
 import argparse
 import json
+import math
 import os
 import shlex
 import socket
@@ -33,12 +43,17 @@ import threading
 import time
 import wave
 
-CHUNK_BYTES = 1280 * 2  # 80 ms of 16 kHz mono PCM16
+FRAME_SAMPLES = 1280  # 80 ms at 16 kHz
+CHUNK_BYTES = FRAME_SAMPLES * 2  # one frame of mono PCM16
+DIRECTION_TRIGGERS = {"hotword", "voice"}
 
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--wav", required=True)
+    parser.add_argument("--wav", default=None,
+                        help="16 kHz mono fixture (default with --spatial-wav: its channel 0)")
+    parser.add_argument("--spatial-wav", default=None,
+                        help="16 kHz multichannel fixture for {spatial_socket}")
     parser.add_argument("--helper", required=True, help="command, with {socket} and {model}")
     parser.add_argument("--model", default="")
     parser.add_argument("--settle", type=float, default=4.0,
@@ -57,14 +72,33 @@ def main() -> int:
                              "— 'unknown' is the reserved one for a voice nobody knows")
     parser.add_argument("--expect-text", default=None,
                         help="fail unless this appears in a transcript (case-insensitive)")
+    parser.add_argument("--expect-azimuth", type=float, default=None,
+                        help="direction events must report this azimuth (degrees)")
+    parser.add_argument("--azimuth-tolerance", type=float, default=15.0)
+    parser.add_argument("--min-confidence", type=float, default=0.3,
+                        help="direction events below this are reported but not judged")
+    parser.add_argument("--expect-direction-trigger", default="hotword",
+                        help="at least one judged direction event must have this trigger")
+    parser.add_argument("--require-spatial", action="store_true",
+                        help="fail, rather than skip, when ready has no 'spatial' field")
     args = parser.parse_args()
+    if args.wav is None and args.spatial_wav is None:
+        parser.error("--wav or --spatial-wav is required")
 
     sock_path = f"/tmp/conform-{os.getpid()}.sock"
     listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     listener.bind(sock_path)
     listener.listen(1)
 
-    command = shlex.split(args.helper.format(socket=sock_path, model=args.model))
+    spatial_path = f"/tmp/conform-{os.getpid()}-spatial.sock"
+    spatial_listener = None
+    if args.spatial_wav:
+        spatial_listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        spatial_listener.bind(spatial_path)
+        spatial_listener.listen(1)
+
+    command = shlex.split(args.helper.format(
+        socket=sock_path, model=args.model, spatial_socket=spatial_path))
     print(f"  $ {' '.join(command)}")
 
     proc = subprocess.Popen(
@@ -98,10 +132,25 @@ def main() -> int:
                 continue
             events.append(event)
 
-    threading.Thread(target=read_events, daemon=True).start()
+    reader = threading.Thread(target=read_events, daemon=True)
+    reader.start()
 
     conn, _ = listener.accept()
     os.unlink(sock_path)
+
+    # The helper may connect the two sockets in either order; a connection
+    # it made first is already waiting in the backlog. One that never comes
+    # means the helper is not taking spatial audio — judged below by
+    # whether `ready` offered it, not here.
+    spatial_conn = None
+    if spatial_listener is not None:
+        spatial_listener.settimeout(3.0)
+        try:
+            spatial_conn, _ = spatial_listener.accept()
+        except socket.timeout:
+            print("  !! helper never connected to the spatial socket")
+        spatial_listener.close()
+        os.unlink(spatial_path)
 
     def send(command: dict) -> None:
         proc.stdin.write(json.dumps(command) + "\n")
@@ -110,20 +159,41 @@ def main() -> int:
     if not args.no_arm:
         send({"cmd": "arm"})
 
-    with wave.open(args.wav) as w:
-        if w.getframerate() != 16000 or w.getnchannels() != 1:
-            print(f"  !! {args.wav} must be 16 kHz mono")
-            return 2
-        audio = w.readframes(w.getnframes())
+    spatial, channels = b"", 0
+    if args.spatial_wav:
+        with wave.open(args.spatial_wav) as w:
+            channels = w.getnchannels()
+            if w.getframerate() != 16000 or w.getsampwidth() != 2 or channels < 2:
+                print(f"  !! {args.spatial_wav} must be 16 kHz PCM16 with 2+ channels")
+                return 2
+            spatial = w.readframes(w.getnframes())
+    if args.wav:
+        with wave.open(args.wav) as w:
+            if w.getframerate() != 16000 or w.getnchannels() != 1:
+                print(f"  !! {args.wav} must be 16 kHz mono")
+                return 2
+            audio = w.readframes(w.getnframes())
+    else:
+        # Channel 0, as a shell does it (DIRECTION-SPEC §6).
+        audio = memoryview(spatial).cast("h")[0::channels].tobytes()
+    if spatial and len(audio) * channels != len(spatial):
+        print("  !! --wav and --spatial-wav differ in length; they must be the same capture")
+        return 2
 
     # Pad to a whole frame: a real microphone never stops mid-frame, and a
     # partial tail would sit in the helper's carry buffer forever. Dropping
     # it changed the *first* word of the transcript — see AD-17 finding 2.
     if remainder := len(audio) % CHUNK_BYTES:
         audio += b"\x00" * (CHUNK_BYTES - remainder)
+        spatial += b"\x00" * ((CHUNK_BYTES - remainder) * channels) if spatial else b""
 
-    for offset in range(0, len(audio), CHUNK_BYTES):
+    # Lockstep: frame n on one socket is frame n on the other, which is the
+    # contract — the core pairs them by count, never by arrival time.
+    spatial_chunk = CHUNK_BYTES * channels
+    for frame, offset in enumerate(range(0, len(audio), CHUNK_BYTES)):
         conn.sendall(audio[offset:offset + CHUNK_BYTES])
+        if spatial_conn is not None:
+            spatial_conn.sendall(spatial[frame * spatial_chunk:(frame + 1) * spatial_chunk])
         time.sleep(0.08)
 
     if not args.no_arm:
@@ -141,6 +211,7 @@ def main() -> int:
     try:
         proc.wait(timeout=5)
         exited = f"exit {proc.returncode}"
+        reader.join(timeout=2)  # lines written just before exit are still in the pipe
     except subprocess.TimeoutExpired:
         proc.kill()
         exited = "DID NOT EXIT within 5s"
@@ -207,10 +278,72 @@ def main() -> int:
         if args.expect_text.lower() not in joined:
             failures.append(f"expected text {args.expect_text!r} not found")
 
+    if args.spatial_wav:
+        failures += check_direction(args, events, ready)
+
     for reason in failures:
         print(f"  ✗ {reason}")
     print("  RESULT     : PASS\n" if not failures else "  RESULT     : FAIL\n")
     return 0 if not failures else 1
+
+
+def check_direction(args, events: list[dict], ready: dict) -> list[str]:
+    """The `direction` contract: field shapes always, azimuth when asked."""
+    spatial = ready.get("spatial")
+    directions = [e for e in events if e.get("event") == "direction"]
+    if not spatial:
+        if args.require_spatial:
+            return ["ready has no 'spatial' field, and --require-spatial was given"]
+        print("  direction  : SKIPPED — ready offers no 'spatial' (helper without direction)")
+        return []
+    print(f"  spatial    : {spatial}")
+
+    failures = []
+    for e in directions:
+        problems = []
+        az, conf = e.get("azimuth"), e.get("confidence")
+        if not isinstance(az, (int, float)) or not 0 <= az < 360:
+            problems.append(f"azimuth {az!r} not in [0, 360)")
+        if not isinstance(conf, (int, float)) or not 0 <= conf <= 1:
+            problems.append(f"confidence {conf!r} not in [0, 1]")
+        if e.get("trigger") not in DIRECTION_TRIGGERS:
+            problems.append(f"trigger {e.get('trigger')!r}")
+        if not isinstance(e.get("settled"), bool):
+            problems.append("settled is not a boolean")
+        if not (isinstance(e.get("started_at"), (int, float))
+                and isinstance(e.get("ended_at"), (int, float))
+                and e["started_at"] <= e["ended_at"]):
+            problems.append("started_at/ended_at missing or reversed")
+        failures += [f"direction event {problems[0]}: {e}"] if problems else []
+
+    judged = [e for e in directions
+              if isinstance(e.get("confidence"), (int, float))
+              and e["confidence"] >= args.min_confidence]
+    for e in directions:
+        mark = "" if e in judged else "  (below --min-confidence, not judged)"
+        print(f"  direction  : {e.get('trigger')} {e.get('azimuth')}° "
+              f"conf {e.get('confidence')} settled={e.get('settled')}{mark}")
+    if not directions:
+        failures.append("ready offers spatial, but no direction event arrived")
+    elif args.expect_azimuth is not None:
+        if not judged:
+            failures.append(f"no direction event with confidence >= {args.min_confidence}")
+        for e in judged:
+            err = angle_error(e["azimuth"], args.expect_azimuth)
+            if err > args.azimuth_tolerance:
+                failures.append(f"direction {e['azimuth']}° is {err:.0f}° from "
+                                f"{args.expect_azimuth:.0f}° "
+                                f"(tolerance {args.azimuth_tolerance:.0f}°)")
+        if args.expect_direction_trigger and not any(
+                e.get("trigger") == args.expect_direction_trigger for e in judged):
+            failures.append(f"no judged direction event with trigger "
+                            f"{args.expect_direction_trigger!r}")
+    return failures
+
+
+def angle_error(a: float, b: float) -> float:
+    """Smallest difference between two bearings, in degrees — 355° and 5° are 10° apart."""
+    return abs(math.remainder(a - b, 360.0))
 
 
 def rss_mb(pid: int) -> float:

@@ -39,6 +39,28 @@ class AlexaLedPattern:
 
         self.show(pixels)
 
+    def point(self, direction=0):
+        """Listening, with the speaker's side lit: dim blue, one LED bright
+        green at ``direction`` and its two neighbours softer.
+
+        The neighbours are on purpose. A bearing from a 6 cm array is good
+        to a few tens of degrees on a bad day, and three LEDs read as
+        "that side" where one lit LED next to an unlit one reads as a claim
+        of precision the estimate does not have.
+
+        Args:
+            direction: Degrees (0-360); LED k is at k * 360/number degrees.
+        """
+        n = self.pixels_number
+        position = int((direction + 180 / n) / (360 / n)) % n
+
+        pixels = [0, 0, 0, 24] * n
+        pixels[position * 4 + 2] = 64
+        for neighbour in ((position - 1) % n, (position + 1) % n):
+            pixels[neighbour * 4 + 2] = 16
+
+        self.show(pixels)
+
     def listen(self):
         """Show listening pattern (all LEDs dim blue)."""
         pixels = [0, 0, 0, 24] * self.pixels_number

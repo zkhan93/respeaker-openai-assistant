@@ -1,0 +1,22 @@
+[Unit]
+Description=Raneen LED ring - follows raneen-core's ZMQ events (wake word, listen, think)
+# A ZMQ consumer: it only talks to the core over the wire, never in-process.
+After=raneen-core.service
+Wants=raneen-core.service
+
+[Service]
+User=pi
+Group=pi
+SupplementaryGroups=spi gpio
+WorkingDirectory=/home/pi/llm-assistant/voice-assistant
+# System Python on Raspberry Pi OS already has pyzmq, spidev and gpiozero,
+# and the LED modules import nothing heavier — so no virtualenv is needed.
+Environment=PYTHONPATH=/home/pi/llm-assistant/voice-assistant/packages/voice-assistant/src
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/usr/bin/python3 -m voice_assistant.consumers.led.zmq_leds --endpoint tcp://127.0.0.1:5555
+Restart=always
+RestartSec=5
+SyslogIdentifier=raneen-leds
+
+[Install]
+WantedBy=multi-user.target

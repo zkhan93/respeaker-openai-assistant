@@ -26,6 +26,7 @@ mod mem;
 mod pipeline;
 mod protocol;
 mod serve;
+mod spatial;
 mod speaker;
 mod stt;
 
@@ -43,11 +44,14 @@ raneen-core — audio in, text out
 USAGE:
     raneen-core bench <model.bin> <audio.wav> [--repeats N] [--language L] [--threads N]
     raneen-core voiceprint <a.wav> <b.wav> [...] [--window SECS]
+    raneen-core direction --mic-geometry <array.json> <multichannel.wav> [...]
+                          [--window SECS]
     raneen-core serve [model.bin] --audio-socket <path> [--trigger MODE] [--vad KIND]
                       [--stt KIND] [--stt-url URL] [--stt-model NAME] [--stt-key KEY]
                       [--stt-timeout SECS] [--stt-fallback none]
                       [--speaker-window SECS] [--speaker-store PATH]
                       [--speaker-threshold N]
+                      [--spatial-socket <path> --mic-geometry <array.json>]
                       [--silence-frames N] [--pre-roll-frames N] [--max-seconds N]
                       [--min-confidence N] [--language L] [--threads N]
 
@@ -243,6 +247,21 @@ SPEAKER IDENTIFICATION (--speaker-window SECONDS, off by default):
 
     **This costs ~125 MB of resident memory** for as long as it is on.
 
+DIRECTION (--spatial-socket PATH --mic-geometry FILE, off by default):
+    Where speech came from, for a shell whose microphone is an array. The
+    shell sends every channel, interleaved, on a second socket it listens
+    on, sample-aligned with the mono one; the geometry file says where
+    each mic is. The mono socket does not change.
+
+        {'type':'direction','azimuth':89.6,'confidence':0.67,
+         'trigger':'hotword','settled':true,...}
+
+    `trigger: hotword` is one bearing per wake word; `trigger: voice` is
+    one every ~0.5 s of speech and a settled one when the speaker stops.
+    Ignore confidence below ~0.3. `ready` gains `spatial` when this is on.
+    RANEEN_SPATIAL_SOCKET and RANEEN_MIC_GEOMETRY also set them.
+    `raneen-core direction` runs the same arithmetic on a recording.
+
 MEASURING IT (raneen-core voiceprint a.wav b.wav …):
     Prints the cosine matrix for a set of 16 kHz mono recordings — no
     registry, no threshold, no matching. The filename before the first
@@ -296,6 +315,7 @@ fn main() -> ExitCode {
         Some("bench") => run_bench(&args[1..]),
         Some("serve") => run_serve(&args[1..]),
         Some("voiceprint") => run_voiceprint(&args[1..]),
+        Some("direction") => run_direction(&args[1..]),
         Some("--help") | Some("-h") | None => {
             print!("{USAGE}");
             return ExitCode::SUCCESS;
@@ -312,6 +332,96 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// Direction of arrival over recorded multichannel WAVs — no sockets, no
+/// events. The offline half of DIRECTION-SPEC: run it on a capture from the
+/// array (step 6, speaking from marked positions) or on a protocol fixture,
+/// and it prints what the core would have said, window by window and over
+/// the whole file.
+///
+/// **The same code as `serve`**, not a reimplementation: a measurement
+/// taken here is a measurement of what ships.
+fn run_direction(args: &[String]) -> Result<(), String> {
+    let mut paths: Vec<&String> = Vec::new();
+    let mut rest = args.iter();
+    while let Some(arg) = rest.next() {
+        if arg.starts_with("--") {
+            rest.next();
+        } else {
+            paths.push(arg);
+        }
+    }
+    let geometry_path =
+        flag(args, "--mic-geometry").ok_or("direction needs --mic-geometry <array.json>")?;
+    let text =
+        std::fs::read_to_string(&geometry_path).map_err(|e| format!("{geometry_path}: {e}"))?;
+    let geometry = spatial::geometry::Geometry::from_json(&text)
+        .map_err(|e| format!("{geometry_path}: {e}"))?;
+    let window: f32 = flag(args, "--window")
+        .map(|v| v.parse().map_err(|_| "--window wants seconds".to_string()))
+        .transpose()?
+        .unwrap_or(0.5);
+    if paths.is_empty() {
+        return Err("direction needs at least one wav file".into());
+    }
+
+    for path in &paths {
+        let mut reader = hound::WavReader::open(path).map_err(|e| format!("{path}: {e}"))?;
+        let spec = reader.spec();
+        if spec.sample_rate as usize != audio::SAMPLE_RATE || spec.bits_per_sample != 16 {
+            return Err(format!(
+                "{path}: needs 16 kHz PCM16, got {} Hz {}-bit",
+                spec.sample_rate, spec.bits_per_sample
+            ));
+        }
+        if usize::from(spec.channels) != geometry.channels() {
+            return Err(format!(
+                "{path}: {} channels, but {} describes {} mics",
+                spec.channels,
+                geometry.id,
+                geometry.channels()
+            ));
+        }
+        let samples: Vec<i16> = reader.samples::<i16>().filter_map(Result::ok).collect();
+        let channels = geometry.channels();
+        let step = (window * audio::SAMPLE_RATE as f32) as usize * channels;
+
+        println!("{path}");
+        let mut whole =
+            spatial::doa::DirectionEstimator::new(geometry.clone(), audio::SAMPLE_RATE as u32);
+        let mut part =
+            spatial::doa::DirectionEstimator::new(geometry.clone(), audio::SAMPLE_RATE as u32);
+        for (i, chunk) in samples.chunks(step.max(channels)).enumerate() {
+            whole.push(chunk);
+            part.reset();
+            part.push(chunk);
+            if let Some(e) = part.estimate() {
+                println!("  {:6.2}s  {}", i as f32 * window, describe(&e));
+            }
+        }
+        match whole.estimate() {
+            Some(e) => println!("  whole    {}", describe(&e)),
+            None => println!("  whole    too short for one frame"),
+        }
+    }
+    Ok(())
+}
+
+fn describe(e: &spatial::doa::Estimate) -> String {
+    format!(
+        "azimuth {:6.1}°  confidence {:.2}{}  elevation ~{:4.1}°  residual {:4.1} µs  ({} frames)",
+        e.azimuth,
+        e.confidence,
+        if e.confidence < 0.3 {
+            " (ignore)"
+        } else {
+            "         "
+        },
+        e.elevation,
+        e.residual_s * 1e6,
+        e.frames
+    )
 }
 
 /// The cosine matrix for a set of recordings — no registry, no
@@ -653,12 +763,41 @@ fn run_serve(args: &[String]) -> Result<(), String> {
     // used and tested against the real app before any UI exists for it.
     let endpoint = flag(args, "--zmq-pub").or_else(|| std::env::var("RANEEN_ZMQ_PUB").ok());
 
+    let spatial = spatial_input(args)?;
+
     serve::run(
         &stt_spec(args, &policy.language)?,
         &socket,
         policy,
         endpoint.as_deref(),
+        spatial,
     )
+}
+
+/// `--spatial-socket` and `--mic-geometry`: both or neither.
+///
+/// One without the other is refused rather than ignored. A socket with no
+/// geometry cannot be read (the channel count comes from the file), and a
+/// geometry with no socket is somebody who believes direction is on.
+fn spatial_input(args: &[String]) -> Result<Option<serve::SpatialInput>, String> {
+    let socket =
+        flag(args, "--spatial-socket").or_else(|| std::env::var("RANEEN_SPATIAL_SOCKET").ok());
+    let geometry =
+        flag(args, "--mic-geometry").or_else(|| std::env::var("RANEEN_MIC_GEOMETRY").ok());
+    match (socket, geometry) {
+        (None, None) => Ok(None),
+        (Some(_), None) => Err("--spatial-socket needs --mic-geometry <array.json>".into()),
+        (None, Some(_)) => Err("--mic-geometry needs --spatial-socket <path>".into()),
+        (Some(socket), Some(path)) => {
+            let text = std::fs::read_to_string(&path).map_err(|e| format!("{path}: {e}"))?;
+            let geometry = spatial::geometry::Geometry::from_json(&text)
+                .map_err(|e| format!("{path}: {e}"))?;
+            Ok(Some(serve::SpatialInput {
+                socket: socket.into(),
+                geometry,
+            }))
+        }
+    }
 }
 
 /// Which engine, and how to reach it.

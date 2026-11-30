@@ -45,25 +45,43 @@ pub fn levels(samples: &[i16]) -> (i32, Vec<i32>) {
 /// routinely straddles two reads. Dropping the remainder would put a
 /// click at every read boundary and lose audio; carrying it is the
 /// entire job of this type.
-#[derive(Default)]
 pub struct FrameBuffer {
     carry: Vec<u8>,
+    frame_bytes: usize,
+}
+
+/// The mono stream: one channel, 80 ms frames.
+impl Default for FrameBuffer {
+    fn default() -> Self {
+        Self::interleaved(1)
+    }
 }
 
 impl FrameBuffer {
+    /// 80 ms frames of `channels` interleaved channels — the spatial
+    /// stream, whose frame *n* is the mono stream's frame *n*. Same
+    /// re-blocking rule, wider frames (protocol/README.md, "Spatial audio").
+    pub fn interleaved(channels: usize) -> Self {
+        assert!(channels > 0, "a stream needs at least one channel");
+        Self {
+            carry: Vec::new(),
+            frame_bytes: CHUNK_BYTES * channels,
+        }
+    }
+
     /// Feed raw bytes, get back whole frames as i16 samples.
     pub fn push(&mut self, bytes: &[u8]) -> Vec<Vec<i16>> {
         self.carry.extend_from_slice(bytes);
 
         let mut frames = Vec::new();
-        while self.carry.len() >= CHUNK_BYTES {
-            // `as_chunks` rather than `chunks_exact(2)`: the chunk size is a
-            // constant, so the compiler can hand back `[u8; 2]` directly and
-            // the little-endian decode needs no bounds checks. `CHUNK_BYTES`
-            // is even, so the remainder is always empty and is dropped.
-            let (pairs, _) = self.carry[..CHUNK_BYTES].as_chunks::<2>();
+        while self.carry.len() >= self.frame_bytes {
+            // `as_chunks` rather than `chunks_exact(2)`: the compiler can
+            // hand back `[u8; 2]` directly and the little-endian decode
+            // needs no bounds checks. A frame is a whole number of
+            // samples, so the remainder is always empty and is dropped.
+            let (pairs, _) = self.carry[..self.frame_bytes].as_chunks::<2>();
             let frame: Vec<i16> = pairs.iter().map(|p| i16::from_le_bytes(*p)).collect();
-            self.carry.drain(..CHUNK_BYTES);
+            self.carry.drain(..self.frame_bytes);
             frames.push(frame);
         }
         frames
@@ -99,5 +117,17 @@ mod tests {
         let frames = buf.push(&bytes[3..]);
         assert_eq!(frames.len(), 2);
         assert!(frames.iter().all(|f| f.len() == CHUNK_SAMPLES));
+    }
+
+    #[test]
+    fn interleaved_frames_are_80_ms_of_every_channel() {
+        // Four channels: one frame is 1280 sample frames, 5120 samples,
+        // so frame n here lines up with frame n of the mono stream.
+        let mut buf = FrameBuffer::interleaved(4);
+        let bytes = vec![0u8; CHUNK_BYTES * 4 * 2 + 7];
+        let frames = buf.push(&bytes);
+        assert_eq!(frames.len(), 2);
+        assert!(frames.iter().all(|f| f.len() == CHUNK_SAMPLES * 4));
+        assert!(buf.push(&[]).is_empty(), "the 7-byte tail is carried");
     }
 }

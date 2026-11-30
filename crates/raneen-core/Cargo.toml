@@ -30,6 +30,9 @@ tract-onnx = "0.21"
 # port — realfft and thiserror, no cmake and no bindgen. Deliberately NOT
 # `knf-rs`, which vendors C++ and needs libclang at build time.
 kaldi-native-fbank = "0.1"
+# Direction of arrival (src/spatial): the forward FFT for GCC-PHAT. Already
+# in the graph through kaldi-native-fbank, so this adds no new code.
+realfft = "3"
 
 [profile.release]
 # The bundle-size half of the story: LTO plus one codegen unit lets the
