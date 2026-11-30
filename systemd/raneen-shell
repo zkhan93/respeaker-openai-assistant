@@ -1,0 +1,41 @@
+#!/bin/bash
+# Raneen "shell" for pi-bot: owns the ReSpeaker mic, feeds raneen-core.
+#
+# Installed on pi-bot as /home/pi/pi-bot/bin/raneen-shell, run by
+# raneen-core.service (this folder); settings in raneen.env (see
+# raneen.env.example). This repo copy is the source: edit here, copy over.
+#
+# raneen-core never opens a device (AD-16). It CONNECTS to AF_UNIX sockets
+# and reads PCM16 / 16 kHz from them. core_feeder.py LISTENS on two:
+#   audio.sock    channel 0, mono  — what transcription and the wake word hear
+#   spatial.sock  all 4 channels   — what the core works out direction from
+# and, once the core has connected to both, starts ONE 4-channel arecord and
+# cuts both streams from the same read, so frame n is frame n on each.
+# (Before 2026-11-28 this was socat + bin/mic-capture, mono only; both kept
+#  as *.bak-mono — copy raneen-shell.bak-mono back to undo.)
+#
+# If either side dies (mic unplugged, arecord error, core crash) this script
+# exits, and systemd restarts the pair together — the core never sits deaf.
+set -uo pipefail
+RUN="${RUNTIME_DIRECTORY:-/run/raneen}"
+SOCK="$RUN/audio.sock"
+SPATIAL="$RUN/spatial.sock"
+REPO=/home/pi/llm-assistant/voice-assistant
+GEOMETRY="$REPO/packages/voice-assistant/config/mic-arrays/respeaker-4mic.json"
+FEEDER="$REPO/packages/voice-assistant/src/voice_assistant/adapters/core_feeder.py"
+
+rm -f "$SOCK" "$SPATIAL"
+python3 "$FEEDER" --mono-socket "$SOCK" --spatial-socket "$SPATIAL" --geometry "$GEOMETRY" &
+for _ in $(seq 50); do [ -S "$SOCK" ] && [ -S "$SPATIAL" ] && break; sleep 0.1; done
+
+# stdin is the core's command channel and EOF makes it exit, so hold it open.
+# RANEEN_ARGS comes from /home/pi/pi-bot/raneen.env.
+# shellcheck disable=SC2086
+/home/pi/pi-bot/bin/raneen-core serve --audio-socket "$SOCK" \
+  --spatial-socket "$SPATIAL" --mic-geometry "$GEOMETRY" \
+  $RANEEN_ARGS < <(exec sleep infinity) \
+  | grep --line-buffered -v '"event":"level"' &   # level meters ~12/s would flood the journal (SD wear)
+
+wait -n
+echo "raneen-shell: mic feed or core exited; restarting both" >&2
+exit 1

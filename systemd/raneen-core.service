@@ -1,0 +1,18 @@
+[Unit]
+Description=Raneen core - ReSpeaker mic -> VAD/wake word/STT -> ZMQ on tcp://*:5555
+After=network-online.target sound.target
+Wants=network-online.target
+
+[Service]
+User=pi
+Group=pi
+SupplementaryGroups=audio
+RuntimeDirectory=raneen
+EnvironmentFile=/home/pi/pi-bot/raneen.env
+ExecStart=/home/pi/pi-bot/bin/raneen-shell
+Restart=always
+RestartSec=5
+SyslogIdentifier=raneen-core
+
+[Install]
+WantedBy=multi-user.target
