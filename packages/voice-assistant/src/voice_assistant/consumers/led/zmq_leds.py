@@ -24,7 +24,9 @@ core event                  ring
 ``state: listen / armed``   ``listen`` — all dim blue (held back briefly
                             after a wake word, so a bearing arriving just
                             after can replace it)
-``state: think``            ``think`` — rotating, while STT runs
+``state: think``            ``think`` — rotating, while STT runs; but not
+                            for a length cut (below): the ring keeps
+                            listening
 ``state: off``              ``off``
 anything stuck on           ``off`` after ``--idle-timeout`` seconds
 ==========================  ==============================================
@@ -40,6 +42,29 @@ points at the first and follows the rest until the turn stops listening.
 Bearings below ``--min-confidence`` are ignored, and ``voice`` bearings
 outside a turn are too — the same rule as plain ``voice_started``. The
 azimuth needs no offset: the geometry file's frame puts LED *k* at *k*·30°.
+
+**A length cut is not the end of a turn.** The core cuts a turn that runs
+past ``--max-seconds``, transcribes that piece and keeps listening. It
+says ``think`` for the piece and then, on purpose, nothing — the person
+never stopped — so a ring that took every ``think`` as "done" sat on think
+until the next wake word. On the wire the two differ only in what comes
+before the ``think``:
+
+======================  ===================================================
+real end of a turn      ``voice_stopped`` (``vad``) → ``think`` →
+                        ``transcript`` → ``off``
+                        (hotkey: ``disarmed`` → ``think`` → …)
+length cut, still on    ``think`` → ``transcript`` → nothing
+======================  ===================================================
+
+So a ``think`` counts only once the turn has ended: a ``vad`` stop or a
+``disarmed`` since it opened. Otherwise it is a cut, and the ring keeps
+pointing and following. This relies on the core publishing the stop
+before the ``think`` it causes, which it does in the same frame on one
+socket (serve.rs, the turn loop); ``test_a_length_cut_keeps_the_ring_listening``
+replays the real sequence. If a stop is lost (PUB/SUB may drop), the
+ring shows listening for the half-second the last piece takes, and the
+``off`` after it still closes the turn — it cannot get stuck.
 """
 
 from __future__ import annotations
@@ -108,11 +133,20 @@ class LedLogic:
         # do running bearings move the ring.
         self._in_turn = False
         self._pointing_at: Optional[float] = None
+        # A length cut vs a real end (module docstring): is a turn open,
+        # and has anything ended it since?
+        self._listening = False
+        self._stop_seen = False
 
     def on_event(self, event: dict, now: float) -> Optional[Command]:
         kind = event.get("type")
 
+        if kind == "voice_stopped" and event.get("source") == "vad":
+            self._stop_seen = True
+            return None
+
         if kind == "hotword_detected":
+            self._listening, self._stop_seen = True, False
             self._wakeup_at = now
             self._in_turn = True
             self._pointing_at = None
@@ -136,10 +170,18 @@ class LedLogic:
             return Command("point", direction=self._pointing_at)
 
         if kind == "state":
-            pattern = STATE_TO_PATTERN.get(event.get("pattern", ""))
+            core = event.get("pattern", "")
+            if core in ("listen", "armed"):
+                self._listening, self._stop_seen = True, False
+            elif core == "disarmed":
+                self._stop_seen = True  # the hotkey's end of a turn
+            pattern = STATE_TO_PATTERN.get(core)
             if pattern is None:
                 return None
+            if core == "think" and self._listening and not self._stop_seen:
+                return None  # a length cut: still listening, leave the ring
             if pattern in ("think", "speak", "off"):
+                self._listening = False
                 self._in_turn = False
                 self._pointing_at = None
             if pattern == "listen" and self._pointing_at is not None:

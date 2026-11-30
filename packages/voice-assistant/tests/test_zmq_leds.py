@@ -59,6 +59,71 @@ def test_the_ring_points_at_the_speaker_and_follows_them():
     assert [c.direction for c in cmds[1:4]] == [285.1, 284.3, 283.4]
 
 
+def test_a_length_cut_keeps_the_ring_listening():
+    # pi-bot, 2026-11-29 20:33: a turn ran past --max-seconds 25 and was
+    # cut three times. Each cut is `think` → result → nothing; only the
+    # real end has a `vad` stop in front of its `think`.
+    logic = LedLogic()
+    logic._core_sends_direction = True
+    cut = [
+        {"type": "state", "pattern": "think"},
+        {"type": "transcription_failed", "message": "HTTP 500", "seconds": 25.0},
+    ]
+    cmds = run(
+        logic,
+        [
+            {"type": "hotword_detected", "hotword": "alexa"},
+            {"type": "state", "pattern": "listen"},
+            direction(90.0),
+            *cut,
+            direction(120.0, "voice"),  # still followed after a cut
+            *cut,
+            {"type": "voice_stopped", "source": "recorder"},  # not the turn's end
+            *cut,
+            {"type": "voice_stopped", "source": "vad"},
+            {"type": "state", "pattern": "think"},
+            {"type": "transcript", "text": "a long one", "seconds": 17.4},
+            {"type": "state", "pattern": "off"},
+        ],
+    )
+    assert [c.pattern for c in cmds] == ["listen", "point", "point", "think", "off"]
+    assert cmds[2].direction == 120.0
+
+
+def test_a_lost_stop_cannot_leave_the_ring_stuck():
+    # The `vad` stop was dropped: the last piece shows as listening, and
+    # the `off` after its result still closes the turn.
+    logic = LedLogic()
+    cmds = run(
+        logic,
+        [
+            {"type": "state", "pattern": "listen"},
+            {"type": "state", "pattern": "think"},
+            {"type": "transcript", "text": "hi"},
+            {"type": "state", "pattern": "off"},
+        ],
+    )
+    assert [c.pattern for c in cmds] == ["listen", "off"]
+    assert logic.on_event({"type": "state", "pattern": "think"}, now=9.0).pattern == "think", (
+        "the next turn starts clean"
+    )
+
+
+def test_hotkey_release_is_the_end_of_a_turn():
+    logic = LedLogic()
+    cmds = run(
+        logic,
+        [
+            {"type": "state", "pattern": "armed"},
+            {"type": "state", "pattern": "think"},  # a cut while the key is held
+            {"type": "state", "pattern": "disarmed"},
+            {"type": "state", "pattern": "think"},
+            {"type": "state", "pattern": "off"},
+        ],
+    )
+    assert [c.pattern for c in cmds] == ["listen", "think", "off"]
+
+
 def test_first_wake_word_lights_the_default_until_the_core_shows_it_sends_direction():
     logic = LedLogic(default_direction=90)
     cmd = logic.on_event({"type": "hotword_detected", "hotword": "alexa"}, now=0.0)
