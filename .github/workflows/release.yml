@@ -6,6 +6,13 @@ name: Release
 #
 # `workflow_dispatch` exists to prove the signing and notarisation path
 # without minting a version. It builds and signs but does not publish.
+#
+# **A release carries every platform or it does not exist.** The build jobs
+# (macos, linux) only produce artefacts; the `publish` job at the end creates
+# the GitHub release once all of them have succeeded, with all their assets in
+# one step. No job publishes on its own: when the macOS job did, a Linux
+# failure would have left a Mac-only release behind, and a user on Linux would
+# find a version with nothing to install.
 on:
   push:
     tags: ["v*"]
@@ -145,7 +152,11 @@ jobs:
       - name: Install pyzmq
         run: python3 -m pip install --user --break-system-packages pyzmq
 
+      # Bounded: the suite takes minutes, and on 2026-11-30 a hung case held
+      # the Tests job for GitHub's 6-hour maximum. A hang must cost a release
+      # 45 minutes, not an afternoon. (conform.py now bounds each case too.)
       - name: Conformance suite
+        timeout-minutes: 45
         env:
           RANEEN_SUITE_STRICT: "1"
         run: |
@@ -286,18 +297,8 @@ jobs:
           path: apps/Raneen/build/*.dmg
           if-no-files-found: error
 
-      # Only for a real tag. A manual run proves the pipeline without
-      # publishing anything, which is what makes it safe to use as a check.
-      - name: Publish the release
-        if: github.ref_type == 'tag'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          gh release create "$GITHUB_REF_NAME" \
-            --title "Raneen $RANEEN_VERSION" \
-            --generate-notes \
-            --verify-tag \
-            apps/Raneen/build/*.dmg
+      # Publishing is the `publish` job's, after every platform has built —
+      # see the note at the top of this file.
 
       # `if: always()` because a failure between import and here would
       # otherwise leave the private key in a keychain on the runner.
@@ -306,3 +307,138 @@ jobs:
         run: |
           security delete-keychain "$RUNNER_TEMP/raneen-signing.keychain-db" || true
           security list-keychain -d user -s login.keychain-db || true
+
+  # ----- Linux --------------------------------------------------------------
+  #
+  # One .deb per architecture (docs/RELEASING.md, "Linux"). Builds in
+  # parallel with macOS and, like it, only produces artefacts; `publish`
+  # releases them together.
+  #
+  # **Built on Ubuntu 24.04, the oldest release we support,** because the
+  # package's library dependencies are computed from what it was linked
+  # against (dpkg-shlibdeps): building on a newer Ubuntu would demand a newer
+  # GTK and glibc than 24.04 has, and the package would refuse to install there.
+  linux:
+    name: raneen .deb (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: amd64
+          # GitHub's arm64 runners are free for public repositories; a private
+          # one needs a plan that includes them, or this job queues forever.
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    defaults:
+      run:
+        working-directory: apps/raneen-linux
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        working-directory: .
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake clang libclang-dev \
+            libgtk-4-dev libadwaita-1-dev \
+            libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
+            dpkg-dev binutils
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            apps/raneen-linux/target
+            apps/raneen-linux/build/target-core-*
+          key: deb-${{ matrix.arch }}-${{ hashFiles('crates/raneen-core/Cargo.lock', 'apps/raneen-linux/Cargo.lock') }}
+
+      # Same rule as the macOS job: the tag is the version.
+      - name: Version
+        run: |
+          if [ "${{ github.ref_type }}" = "tag" ]; then
+            echo "RANEEN_VERSION=${GITHUB_REF_NAME#v}" >> "$GITHUB_ENV"
+          else
+            echo "RANEEN_VERSION=0.0.0~dev${{ github.run_number }}" >> "$GITHUB_ENV"
+          fi
+
+      # The script refuses to package a core whose instructions exceed its
+      # x86-64 level, so a wrong build fails here rather than on a user's CPU.
+      - name: Build the package
+        run: ./scripts/build-deb.sh "$RANEEN_VERSION"
+
+      # Install it the way a user would and run what can run headless: the
+      # shell's argument parsing, and the core this runner's CPU would get.
+      - name: Install and smoke-test
+        run: |
+          sudo apt-get install -y ./build/raneen_*.deb
+          dpkg -L raneen
+          raneen --help
+          # The tag must have reached the binary, not just the file name.
+          test "$(raneen --version)" = "raneen $RANEEN_VERSION"
+          ls /usr/lib/raneen/
+          for core in /usr/lib/raneen/raneen-core*; do
+            if "$core" --help >/dev/null 2>&1; then echo "runs here: $core"; fi
+          done
+
+      - name: Upload the artefact
+        uses: actions/upload-artifact@v4
+        with:
+          name: raneen-deb-${{ matrix.arch }}
+          path: apps/raneen-linux/build/raneen_*.deb
+          if-no-files-found: error
+
+  # The one job that publishes. It runs only when every build job above has
+  # succeeded, checks that each platform's asset is really there, and creates
+  # the release with all of them at once — so there is never a moment, or a
+  # failure, that leaves a release with some platforms missing.
+  publish:
+    name: publish the release (all platforms)
+    if: github.ref_type == 'tag'
+    needs: [macos, linux]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      # One asset per platform, named for this tag. Adding a platform means
+      # adding its line here; a missing one fails the release, it does not
+      # publish without it.
+      - name: Check every platform is present
+        working-directory: dist
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          ls -l
+          missing=""
+          for asset in \
+              "Raneen-${VERSION}-arm64.dmg" \
+              "raneen_${VERSION}-1_amd64.deb" \
+              "raneen_${VERSION}-1_arm64.deb"; do
+            [ -f "$asset" ] || missing="$missing $asset"
+          done
+          if [ -n "$missing" ]; then
+            echo "::error::Not publishing: missing$missing"
+            exit 1
+          fi
+          echo "all platforms present"
+
+      - name: Create the release
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "Raneen ${GITHUB_REF_NAME#v}" \
+            --generate-notes \
+            --verify-tag \
+            Raneen-*.dmg raneen_*.deb

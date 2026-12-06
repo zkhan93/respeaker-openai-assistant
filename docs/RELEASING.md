@@ -1,6 +1,7 @@
 # Releasing
 
-How a signed, notarised `Raneen.dmg` gets built, and what it needs from you.
+How a signed, notarised `Raneen.dmg` and the Linux `.deb`s get built, and what
+they need from you.
 
 - **The pipeline** → [`.github/workflows/release.yml`](../.github/workflows/release.yml)
 - **The gates it runs first** → [`.github/workflows/tests.yml`](../.github/workflows/tests.yml)
@@ -34,8 +35,25 @@ artefact, and publishes nothing.
 | 4 | `make dmg` — builds the core, assembles the bundle, signs it, packages it |
 | 5 | Verifies the signature, then notarises with Apple and staples the ticket |
 | 6 | Asks Gatekeeper what it thinks, on the mounted image |
-| 7 | Publishes the DMG to a GitHub release (tags only) |
+| 7 | Uploads the DMG as a workflow artefact (publishing comes later, below) |
 | 8 | Deletes the keychain, even if an earlier step failed |
+
+Then, in parallel, the Linux jobs build the `.deb`s ("Linux", below). Finally
+the **`publish`** job (tags only) runs once *every* platform has succeeded. It
+checks that each platform's asset is present and creates the GitHub release with
+all of them in one step.
+
+**A release carries every platform or it does not exist.** No build job
+publishes on its own. Until 2026-12-05 the macOS job created the release
+itself, which was fine with one platform; with two, a Linux failure would have
+left a Mac-only release, and a Linux user would see a version with nothing to
+install. If any platform fails, nothing is published. Fix it and push the tag
+again: delete the tag (`git push --delete origin v0.6.0`), fix the problem, and
+re-tag. Adding a platform means adding its file name to the check in
+`publish`, which then refuses to publish without it.
+
+Releases before v0.6.0 have only the DMG, because the Linux app did not exist
+yet.
 
 **The gates run again here on purpose.** A tag can be pushed at a commit whose test
 run never finished — or was never triggered — and a signed, notarised artefact is
@@ -49,6 +67,72 @@ and `pyzmq`, and the summary line said "7 passed" without saying what had not be
 tried.
 
 ---
+
+## Linux
+
+The same tag also produces `raneen_<version>-1_amd64.deb` and
+`raneen_<version>-1_arm64.deb`, attached to the same GitHub release. They need
+no secrets. Two jobs in `release.yml`:
+
+- **`linux`** builds each architecture on Ubuntu 24.04 (x86_64 and arm64
+  runners), installs the package with `apt` on the runner, and smoke-tests it.
+  The build is `apps/raneen-linux/scripts/build-deb.sh`, and you can run the
+  same script locally with `make deb`.
+- **`publish`** (shared with macOS, above) creates the release only once both
+  architectures and the macOS build have succeeded.
+
+What is in the package:
+
+| | |
+| --- | --- |
+| `/usr/bin/raneen` | the GTK shell |
+| `/usr/lib/raneen/raneen-core-x86-64-v{2,3,4}` | the core, one per x86-64 level (amd64) |
+| `/usr/lib/raneen/raneen-core` | the core (arm64: one build) |
+| `/usr/share/gnome-shell/extensions/raneen-indicator@…` | the floating indicator, for all users; each enables it once |
+| `/usr/share/applications`, `icons`, `metainfo` | launcher, icons, the GNOME Software listing |
+
+**Why three x86 cores.** whisper.cpp fixes its instruction set at compile
+time. The shell reads `/proc/cpuinfo` at launch and spawns the highest level the
+CPU supports. One core built for AVX2 would crash with SIGILL on older CPUs,
+and one built for SSE4.2 would run newer CPUs at a fraction of their speed.
+
+**Watch out: `GGML_NATIVE=OFF` does not mean "baseline".** In this ggml version,
+turning native tuning off turns AVX, AVX2, FMA, F16C and BMI2 *on* by default.
+A plain build is therefore an x86-64-v3 binary. The script sets every flag
+explicitly for each level, builds each level in its own target directory
+(`whisper-rs-sys` does not rebuild when a `GGML_*` variable changes), and then
+**disassembles ggml's functions and refuses to package a core with
+instructions above its level**. If that check fails in CI, a flag has stopped
+reaching CMake; do not loosen the check to make the build pass.
+
+**Built on the oldest supported Ubuntu.** Library dependencies are computed by
+`dpkg-shlibdeps` from what the binaries were linked against, so building on a
+newer Ubuntu would raise the minimum GTK and glibc versions and the package
+would refuse to install on 24.04.
+
+**One version line for every platform: the tag.** `v0.6.0` makes
+`Raneen-0.6.0-arm64.dmg` and `raneen_0.6.0-1_amd64.deb`. The `-1` is Debian's
+packaging revision, not a second version, the same way `CFBundleVersion` is
+the Mac's build counter. Three places carry the tag into the Linux build, and
+CI checks the first:
+
+- `raneen --version` and the About dialog (`RANEEN_VERSION` at compile time).
+  The smoke test fails if the installed binary reports anything else.
+- the package's `Version:` field;
+- the release entry in the GNOME Software listing (`metainfo.xml`), rewritten
+  at packaging time, so nobody has to edit it per release.
+
+`apps/raneen-linux/Cargo.toml`'s version only shows in local builds without a
+tag. It is kept at the latest released tag so those agree with the Mac app.
+Untagged CI builds are `0.0.0~dev<run>`: apt sorts `~` below every real
+release, so a test build is never offered as an upgrade.
+
+**The Maintainer field** is `Raneen maintainers <maintainers@raneen.invalid>`
+unless `DEB_MAINTAINER` is set. It is not taken from git, so nobody's personal
+address ends up in a public package by accident.
+
+**Not yet:** an apt repository or PPA (so `apt upgrade` picks up new versions),
+a signed repository, and Flatpak. See ROADMAP step 15.
 
 ## Secrets
 
@@ -155,9 +239,10 @@ classifier is about 3.2 MB and needs only two `cp` lines in the Makefile — the
 blocker is confirming the openWakeWord model licence permits redistribution inside
 a signed binary, which is a different question from pip-installing them.
 
-**x86_64 is not built.** An x86_64 build has to choose an AVX baseline at compile
+**x86_64 is not built for macOS.** An x86_64 build has to choose an AVX baseline at compile
 time and then either crashes with SIGILL on older CPUs or leaves performance on
-newer ones. See ROADMAP, "deliberately not doing".
+newer ones. See ROADMAP, "deliberately not doing". *(Linux does ship x86_64,
+as one core per x86-64 level; see "Linux" above.)*
 
 The arm64 build is portable across every Apple Silicon Mac **only because
 `.cargo/config.toml` sets `GGML_NATIVE=OFF`.** Without it, ggml tunes to whoever

@@ -1,0 +1,55 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- AppStream metadata: what GNOME Software shows, and what Flathub will
+     require later. Checked with appstreamcli validate (offline). -->
+<component type="desktop-application">
+  <id>com.nexuscraftlabs.Raneen</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+  <name>Raneen</name>
+  <summary>Hold a key, speak, and your words are typed</summary>
+  <description>
+    <p>
+      Raneen turns speech into text and types it into the window you are
+      working in. Hold the shortcut, talk, let go — the words appear where
+      your cursor is.
+    </p>
+    <p>
+      Speech recognition runs on this computer with whisper.cpp. A model is
+      downloaded on first run, and nothing you say is sent anywhere.
+    </p>
+    <ul>
+      <li>Works in every app, through the desktop's own shortcut and keyboard permissions</li>
+      <li>Hold to talk, press to toggle, or listen whenever you speak</li>
+      <li>English and multilingual models, from tiny and fast to large and accurate</li>
+      <li>A floating indicator on GNOME, start and stop sounds, and a tray icon</li>
+    </ul>
+  </description>
+  <launchable type="desktop-id">com.nexuscraftlabs.Raneen.desktop</launchable>
+  <developer id="com.nexuscraftlabs">
+    <name>Nexus Craft Labs</name>
+  </developer>
+  <content_rating type="oars-1.1"/>
+  <supports>
+    <control>keyboard</control>
+    <control>pointing</control>
+  </supports>
+  <requires>
+    <display_length compare="ge">360</display_length>
+  </requires>
+  <categories>
+    <category>Utility</category>
+    <category>Accessibility</category>
+  </categories>
+  <keywords>
+    <keyword>dictation</keyword>
+    <keyword>speech</keyword>
+    <keyword>voice</keyword>
+    <keyword>transcribe</keyword>
+  </keywords>
+  <!-- Replaced at packaging time with the tag's version and the build date
+       (scripts/build-deb.sh), so the listing can never name a stale release.
+       The entry here is what a local build without a version reports. -->
+  <releases>
+    <release version="0.5.1" date="2026-12-05"/>
+  </releases>
+</component>
