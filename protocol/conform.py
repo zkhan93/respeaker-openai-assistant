@@ -32,6 +32,7 @@ test, which is what CI runs.
 """
 
 import argparse
+import collections
 import json
 import math
 import os
@@ -46,6 +47,12 @@ import wave
 FRAME_SAMPLES = 1280  # 80 ms at 16 kHz
 CHUNK_BYTES = FRAME_SAMPLES * 2  # one frame of mono PCM16
 DIRECTION_TRIGGERS = {"hotword", "voice"}
+# Seconds a helper may take to connect to the audio socket: model loading
+# included (whisper base.en, CAM++, the wake-word chain), on a cold CI
+# runner. Generous on purpose; its job is to end a hang, not to time startup.
+CONNECT_TIMEOUT = 90
+# Seconds one frame may wait to be accepted by a helper that stopped reading.
+SEND_TIMEOUT = 20
 
 
 def main() -> int:
@@ -105,16 +112,34 @@ def main() -> int:
         command,
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL if args.quiet else subprocess.PIPE,
+        stderr=subprocess.PIPE,
         text=True,
         bufsize=1,
     )
-    if proc.stderr is not None:
-        threading.Thread(
-            target=lambda: [print(f"  [helper] {ln.rstrip()}", file=sys.stderr)
-                            for ln in proc.stderr],
-            daemon=True,
-        ).start()
+    # stderr is always read, and its tail kept, even under --quiet: when a
+    # helper dies the last lines it wrote are the only explanation there is,
+    # and --quiet used to send them to /dev/null.
+    stderr_tail: collections.deque[str] = collections.deque(maxlen=15)
+
+    def read_stderr() -> None:
+        for ln in proc.stderr:
+            stderr_tail.append(ln.rstrip())
+            if not args.quiet:
+                print(f"  [helper] {ln.rstrip()}", file=sys.stderr)
+
+    threading.Thread(target=read_stderr, daemon=True).start()
+
+    def fail_early(why: str) -> int:
+        if proc.poll() is None:
+            proc.kill()
+        print(f"  !! {why}")
+        for ln in stderr_tail:
+            print(f"  [helper] {ln}")
+        print("  RESULT     : FAIL")
+        for path in (sock_path, spatial_path):
+            if os.path.exists(path):
+                os.unlink(path)
+        return 1
 
     events: list[dict] = []
     levels = 0
@@ -135,8 +160,26 @@ def main() -> int:
     reader = threading.Thread(target=read_events, daemon=True)
     reader.start()
 
-    conn, _ = listener.accept()
+    # Bounded. An unbounded accept() turned a helper that died on startup
+    # into a CI job that sat for six hours until GitHub killed it, saying
+    # nothing about which case or why. Now it fails in a minute, naming both.
+    listener.settimeout(0.5)
+    connect_deadline = time.time() + CONNECT_TIMEOUT
+    conn = None
+    while conn is None:
+        try:
+            conn, _ = listener.accept()
+        except socket.timeout:
+            if proc.poll() is not None:
+                return fail_early(
+                    f"helper exited (code {proc.returncode}) before connecting to the audio socket")
+            if time.time() > connect_deadline:
+                return fail_early(
+                    f"helper did not connect to the audio socket within {CONNECT_TIMEOUT}s")
+    conn.settimeout(None)
     os.unlink(sock_path)
+    # A helper that stops reading would otherwise block sendall() forever.
+    conn.settimeout(SEND_TIMEOUT)
 
     # The helper may connect the two sockets in either order; a connection
     # it made first is already waiting in the backlog. One that never comes
@@ -190,11 +233,16 @@ def main() -> int:
     # Lockstep: frame n on one socket is frame n on the other, which is the
     # contract — the core pairs them by count, never by arrival time.
     spatial_chunk = CHUNK_BYTES * channels
-    for frame, offset in enumerate(range(0, len(audio), CHUNK_BYTES)):
-        conn.sendall(audio[offset:offset + CHUNK_BYTES])
-        if spatial_conn is not None:
-            spatial_conn.sendall(spatial[frame * spatial_chunk:(frame + 1) * spatial_chunk])
-        time.sleep(0.08)
+    if spatial_conn is not None:
+        spatial_conn.settimeout(SEND_TIMEOUT)
+    try:
+        for frame, offset in enumerate(range(0, len(audio), CHUNK_BYTES)):
+            conn.sendall(audio[offset:offset + CHUNK_BYTES])
+            if spatial_conn is not None:
+                spatial_conn.sendall(spatial[frame * spatial_chunk:(frame + 1) * spatial_chunk])
+            time.sleep(0.08)
+    except (socket.timeout, BrokenPipeError, ConnectionResetError) as err:
+        return fail_early(f"streaming audio failed at frame {frame}: {err!r}")
 
     if not args.no_arm:
         send({"cmd": "disarm"})
