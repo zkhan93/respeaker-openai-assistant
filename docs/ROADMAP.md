@@ -232,6 +232,25 @@ and the conversation layer stay.
     CAM++ actually separates real speakers here (fidelity is not accuracy), and
     the privacy posture, since a voiceprint is biometric data.
 
+### Linux, and one microphone for every machine — added 2026-12-05
+
+15. **The Linux shell** (`AD-24`, `apps/raneen-linux`). Rust + GTK4/libadwaita
+    around the unchanged core: PipeWire capture through GStreamer, the
+    GlobalShortcuts portal for the key, the RemoteDesktop portal for typing,
+    a StatusNotifierItem tray, the Mac's model catalogue and earcons. The core
+    already builds and runs on x86_64 Linux for a developer; **a release still
+    waits on the x86 ISA answer** (per-variant binaries, or ggml runtime
+    dispatch) — see the amended bullet in §5. *Update 2026-12-05:* answered with
+    per-level binaries. The `.deb` (`make deb`, and the `linux` jobs in
+    `release.yml`) carries x86-64-v2/v3/v4 cores, each checked by disassembly.
+    Next: an apt repository, then Flatpak with the extension on
+    extensions.gnome.org.
+16. **The desk mic** (`AD-25`, [DESK-MIC-SPEC.md](DESK-MIC-SPEC.md)). The Pi's
+    ReSpeaker as a microphone any desktop shell can select: an ungated `b"pcm"`
+    ZeroMQ topic on the Pi, a network source beside each shell's sound-card
+    source, encryption by default. Transcription stays on each desktop.
+    Independent of step 15; the Linux shell gets the source once both exist.
+
 ---
 
 ## 4. Open questions
@@ -261,7 +280,8 @@ and the conversation layer stay.
   `EarconIndicator`). They look unused because Raneen stopped calling them. They
   are the development loop, the core-vs-shell bisect, the only product on Linux
   and Windows, and the only thing CI can run headless.
-- **Not shipping the Rust core on x86** until the whisper.cpp compile-time ISA
+- **Not shipping the Rust core on x86** *(amended 2026-12-05: the Linux shell
+  makes this live; per-architecture and per-ISA-level binaries are accepted — `AD-24`)* until the whisper.cpp compile-time ISA
   problem is solved — one binary either crashes with SIGILL on older CPUs or
   leaves performance on newer ones. It is the top bug cluster in the closest
   comparable product. **This does not exclude the Pi:** aarch64 mandates NEON, so

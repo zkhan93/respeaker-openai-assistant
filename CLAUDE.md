@@ -5,14 +5,16 @@ Guidance for Claude Code (claude.ai/code) working in this repository.
 ## What this is
 
 **Raneen: audio in, text out.** One Rust core (`crates/raneen-core`) serving
-several platform shells — a macOS dictation app (Swift), a Raspberry Pi voice
-appliance (Python), and a desktop CLI (Python). The Pi appliance is where the
+several platform shells — a macOS dictation app (Swift), a Linux dictation app
+(Rust + GTK4/libadwaita), a Raspberry Pi voice appliance (Python), and a
+desktop CLI (Python). The Pi appliance is where the
 project started and it is still shipping; the pipeline it pioneered now lives in
 the shared core.
 
 ```
 SHELL — owns the hardware and the human
   apps/Raneen (Swift)          Core Audio, hotkey tap, menu bar, text insertion
+  apps/raneen-linux (Rust)     GStreamer/PipeWire, portal shortcut + typing, tray, GTK
   packages/voice-assistant     ALSA, APA102 LEDs, ZMQ, systemd
   packages/voice-desktop       sounddevice, keyboard sink
 
@@ -59,6 +61,11 @@ These are the ones an eager change breaks first.
 8. **Build and sign the macOS app; let the user launch it.** Launching from a
    tool shell triggers an Accessibility permission prompt attributed to the
    wrong process.
+9. **The Linux shell spawns the core; it never links it** (`AD-24`), even
+   though both are Rust. `apps/raneen-linux` is deliberately not in a Cargo
+   workspace with `crates/raneen-core`. Launching it for real pops GNOME's
+   shortcut and keyboard-control dialogs, which are the user's to answer: use
+   `--demo --no-core --no-portals` (and Broadway, see its README) to look at it.
 
 ## Commands
 
@@ -78,6 +85,13 @@ cargo build --release --manifest-path crates/raneen-core/Cargo.toml
 make app                            # build core + assemble the bundle
 make dmg                            # + sign with the keychain Developer ID, package
 make check IMPL=rust|python         # the conformance suite
+
+# Linux app (from apps/raneen-linux) — needs libgtk-4-dev libadwaita-1-dev
+# libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev
+make install                        # build core + shell, install under ~/.local
+make check                          # fmt + clippy + tests
+make preview                        # the window with sample content, no side effects
+make deb                            # release .deb; one core per x86-64 level, checked by disassembly
 
 # Python
 uvx ruff check packages/ && uvx ruff format --check packages/
@@ -217,6 +231,8 @@ default to `tcp://*:5555` and `tcp://*:5556`.
 ReSpeaker 4-Mic Array on a Raspberry Pi 4B: AC108 ALSA capture, 12 APA102 LEDs
 (SPI bus 0, device 1), power on GPIO 5. The macOS app needs Apple Silicon —
 `aarch64` mandates NEON, so one build covers every Pi 4/5 and every Apple
-Silicon Mac. x86 is deliberately not shipped: whisper.cpp's compile-time ISA
-selection makes one binary either crash on older CPUs or leave performance on
-newer ones.
+Silicon Mac. x86 macOS is deliberately not shipped: whisper.cpp's compile-time
+ISA selection makes one binary either crash on older CPUs or leave performance
+on newer ones. Linux x86_64 ships one core per x86-64 level (v2/v3/v4) for
+exactly that reason — and note `GGML_NATIVE=OFF` *enables* AVX2 in this ggml,
+so a plain build is v3 (`apps/raneen-linux/scripts/build-deb.sh`).

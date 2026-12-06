@@ -166,6 +166,50 @@ jobs:
       - name: Tests
         run: cargo test --release
 
+  # The Linux shell (AD-24). Hermetic like the core's: settings → argv,
+  # protocol parsing, framing, earcon shape, the per-CPU core choice, and the
+  # audio socket. No display, no portals, no core. It exists so the shell
+  # cannot rot unnoticed on a project whose author mostly runs the Mac app.
+  raneen-linux:
+    name: raneen-linux shell (Rust, GTK)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: apps/raneen-linux
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install GTK, libadwaita and GStreamer headers
+        working-directory: .
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libgtk-4-dev libadwaita-1-dev \
+            libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            apps/raneen-linux/target
+          key: cargo-linux-shell-${{ runner.os }}-${{ hashFiles('apps/raneen-linux/Cargo.lock') }}
+
+      - name: Format check
+        run: cargo fmt --check
+
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Tests
+        run: cargo test
+
   # Conformance: the protocol suite driven against the Rust helper.
   #
   # This is the anti-drift check. It is NOT a duplicate of the unit tests
@@ -252,7 +296,10 @@ jobs:
       # Strict: on a runner where every optional dependency is installed
       # deliberately, a skip means the installation broke rather than that a
       # tool is absent.
+      # Bounded: a hung case once held this job for GitHub's 6-hour maximum
+      # (2026-11-30). The suite takes a few minutes.
       - name: Run conformance suite
+        timeout-minutes: 30
         env:
           RANEEN_SUITE_STRICT: "1"
         run: ./protocol/run-suite.sh rust

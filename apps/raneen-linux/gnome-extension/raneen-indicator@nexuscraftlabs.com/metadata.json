@@ -1,0 +1,12 @@
+{
+  "uuid": "raneen-indicator@nexuscraftlabs.com",
+  "name": "Raneen Indicator",
+  "description": "Shows a floating pill while Raneen is listening or transcribing. Draws only; never takes focus, so dictated text still goes to your window.",
+  "shell-version": [
+    "46",
+    "47",
+    "48",
+    "49",
+    "50"
+  ]
+}

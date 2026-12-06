@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=Raneen
+GenericName=Dictation
+Comment=Hold a key, speak, and your words are typed where you are working
+Exec=raneen
+Icon=com.nexuscraftlabs.Raneen
+Terminal=false
+Categories=Utility;Accessibility;
+Keywords=dictation;speech;voice;transcribe;whisper;
+StartupNotify=true
+SingleMainWindow=true
+DBusActivatable=false

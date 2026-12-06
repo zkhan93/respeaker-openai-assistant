@@ -1124,6 +1124,10 @@ where it needs multi-variant binaries plus a launcher probe. **Do not ship the R
 off-arm64 without solving this** — it is the single most expensive mistake available here,
 and someone else has already made it publicly.
 
+*Amended 2026-12-05:* the Linux shell (AD-24) is the day this became live. Multi-variant
+binaries were accepted; runtime dispatch is to be tried first. The rule stands until
+one of them exists.
+
 **Where the crate lives, and why not `packages/`.** `packages/*` is a `uv` workspace glob;
 a Cargo crate there breaks `uv sync`. Top-level `crates/` is idiomatic for Rust in a
 polyglot repo and unambiguous about which toolchain owns it.
@@ -1746,6 +1750,167 @@ with a detector falls off the same cliff. The alternative, having the core treat
 cursor as silence, was rejected as wall-clock semantics in a component that is otherwise a
 pure function of its frames.
 
+### AD-24 — The Linux shell: Rust, GTK4 + libadwaita, portals, and the core as a child
+
+**Date:** 2026-12-05. **Status:** in progress (`apps/raneen-linux`).
+
+**The problem.** Linux had the core and nothing else: `voice-desktop dictate` is a
+terminal command, not an app. Using Raneen on a Linux machine meant a checkout and
+`uv run`, and none of the macOS shell carries over — roughly 80% of `apps/Raneen` is
+AppKit, SwiftUI, Core Audio and `CGEvent`, none of which exist on Linux. The portable
+remainder (`HelperConfig`, `ModelCatalog`, `SilenceTail`) is small logic, not the
+expensive part.
+
+**Decision.** A second native shell, `apps/raneen-linux`, written in Rust against GTK4
+and libadwaita, that spawns the **same** `raneen-core serve` binary over the **same**
+protocol the Mac app uses.
+
+* **The core stays a child process, even though the shell is now Rust too.** A shared
+  language makes linking `raneen-core` as a library look free: no socket, no JSON, one
+  binary. It is rejected for the reasons AD-15 chose a pipe, plus one AD-15 did not
+  have to face. The protocol stays honest only if every shell uses it — a shell
+  calling internals can depend on behaviour the conformance suite never sees. A
+  whisper.cpp crash (the x86 SIGILL class below) kills the helper and the shell
+  reports and restarts it, rather than vanishing with it. Settings still apply by
+  relaunching with new argv. And `RANEEN_HELPER` and per-CPU binaries need the core to
+  be an executable the shell *chooses*.
+* **Desktop integration goes through XDG portals, not around them.** Wayland has no
+  global key snooping and no general synthetic input, which is correct and is not
+  going to change. So:
+  * the push-to-talk key is a **GlobalShortcuts** portal shortcut — `Activated` and
+    `Deactivated` give press and release, which is what hold-to-talk needs;
+  * text is typed through a **RemoteDesktop** portal keyboard session, which GNOME
+    grants once and can persist with a restore token.
+* **GStreamer for audio in and out.** One dependency covers capture (PipeWire source,
+  conversion and resampling to the contract's 16 kHz mono PCM16 in the pipeline),
+  device enumeration and hot-plug (`DeviceMonitor`), and earcon playback. Every GNOME
+  desktop already has it resident.
+* **The tray is a StatusNotifierItem.** It is what Ubuntu's AppIndicator extension,
+  KDE and most other panels render. Plain GNOME needs an extension for it, so the
+  window must stand alone: closing it keeps the app running, and launching the app
+  again presents it.
+* **Same files as the Mac where the content is the same.** Models in
+  `~/.cache/raneen/models` (the core's own default search path), the same pinned
+  catalogue with the same SHA-256s (AD-21), the same earcon tones. Settings, which are
+  shell-local, live in `$XDG_CONFIG_HOME/raneen/settings.json` — the analogue of the
+  Mac's `UserDefaults` under `raneen.*`.
+* **Look: libadwaita, branded like AD-22.** The brand orange is the accent, for
+  AD-22's reason — every other surface of the product is that orange. Light and dark
+  follow the system.
+
+**What Linux costs, stated so nobody rediscovers it.**
+
+* **A bare modifier cannot be the key.** The Mac binds Right Option alone. The portal
+  takes key *combinations*, and GNOME lets the user choose the final binding in its
+  own dialog. The app proposes one; the user owns it.
+* **Typing is keysyms, not text.** `CGEvent` can post a Unicode string; the portal
+  posts key symbols that the compositor maps through the active layout. Characters
+  outside the layout are the risk, so the shell has a clipboard-and-paste mode as
+  the fallback. Paste is wrong in terminals (Ctrl+Shift+V), which is why it is not the
+  default.
+* **No floating listening panel.** GNOME on Wayland lets no app place a window or keep
+  one above others; layer-shell exists on wlroots and KDE, not Mutter. Feedback is the
+  tray icon, the earcons and the window's own state while it is open.
+* **Consent dialogs on first use.** GNOME asks once to allow the shortcut and once to
+  allow keyboard control. That is the platform working as designed.
+
+**x86_64.** AD-17 says not to ship the core off arm64 until whisper.cpp's compile-time
+ISA selection is solved. The user accepted the multi-binary answer on 2026-12-05:
+separate artefacts per architecture, and on x86_64 per ISA level (x86-64-v2, -v3,
+-v4) with the shell choosing one from `/proc/cpuinfo` before spawning it. A
+developer's own build is unaffected — it runs on the machine that built it. Until the
+variant builds exist, **a release does not ship an x86_64 core**; ggml's runtime
+dispatch (`GGML_BACKEND_DL` + `GGML_CPU_ALL_VARIANTS`) is the better long-term answer
+if `whisper-rs-sys` can be made to build it, and should be tried first.
+
+**Rejected.**
+
+* *Swift on Linux.* The language runs; AppKit, SwiftUI, Core Audio and `CGEvent` do not.
+  It would share the small portable files and nothing expensive.
+* *Tauri or another webview shell.* Buys a Windows UI from the same code, but the
+  hotkey, typing and audio are per-OS regardless, and a webview settings window looks
+  like neither GNOME nor Windows. Revisit only if Windows lands soon after.
+* *Extending `voice-desktop` with a Python GUI.* Packaging a Python GTK app is heavier
+  than a single Rust binary, and the CLI's value is that it stays a CLI (the
+  "CLI path is not dead code" section of AD-16).
+* *Reading `/dev/input` for the key.* Works on X11 and Wayland, and needs the user in
+  the `input` group — every keystroke on the machine readable by the app — and is
+  impossible under Flatpak. Not as a default; possibly an opt-in later.
+* *`ydotool`/`wtype` for typing.* `ydotool` needs a root daemon on `uinput` and is
+  keycode-based; `wtype` speaks a protocol Mutter does not implement.
+
+*Amended 2026-12-05 (same day, after first use):*
+
+* **A floating indicator after all, drawn by a GNOME Shell extension.** The user
+  asked for on-screen feedback like the Mac's panel. Everything said above about
+  windows still holds: an app's own window is stacked under the focused one, and
+  one that took focus would receive the very text Raneen types. Only the shell
+  draws above every window without becoming the focus target. So the app emits
+  one D-Bus signal (`com.nexuscraftlabs.Raneen.Indicator.Update(s state, s text,
+  d level)`, from its own bus name) and a small extension in
+  `apps/raneen-linux/gnome-extension/` draws a pill from it. The extension only
+  listens, never calls back, so it cannot change what the app does; without it the
+  signal goes nowhere and nothing else changes. *Rejected:* a normal GTK window
+  (hidden under the focused one, or stealing focus); `org.gnome.Shell.ShowOSD`
+  (restricted to gnome-settings-daemon since GNOME 41); layer-shell (not in
+  Mutter); a notification (wrong timing and wrong shape for a live level).
+* **Never type while the shortcut is held.** First-day bug, written up in
+  LEARNINGS.md: typed letters combined with the held Super key and Super+L locked
+  the screen. Transcripts that arrive mid-hold are queued until 400 ms after
+  release, and the screen lock now ends any open turn.
+* **"Change…" opens GNOME Settings › Keyboard on a version-1 portal**, which is
+  what GNOME 50 ships; `ConfigureShortcuts` only exists from version 2.
+
+*Amended 2026-12-05 — packaging:* the Linux release is a `.deb` per architecture,
+built by `apps/raneen-linux/scripts/build-deb.sh` and attached to the same
+GitHub release as the DMG. On amd64 it carries **three cores, one per x86-64
+level (v2, v3, v4)**, and the shell's existing `/proc/cpuinfo` probe picks one at
+launch. That is the multi-binary answer to AD-17's open question, chosen over
+ggml's runtime dispatch (`GGML_BACKEND_DL` + `GGML_CPU_ALL_VARIANTS`) because it
+needs nothing from `whisper-rs-sys` beyond the `GGML_*` forwarding it already
+has. Setting it up found that `GGML_NATIVE=OFF` *enables* AVX2 by default (see
+LEARNINGS.md), so every level's flags are spelled out and each build is checked
+by disassembly before it is packaged. Flatpak comes after the `.deb`, with the
+extension on extensions.gnome.org. AppImage was rejected because the portals
+identify apps by an installed `.desktop` file, which an AppImage lacks. Snap was
+rejected because its confinement adds friction for no gain over a `.deb` on Ubuntu.
+
+### AD-25 (proposed) — The desk mic is a microphone the shell can pick
+
+**Date:** 2026-12-05. **Status:** proposed — spec in [DESK-MIC-SPEC.md](DESK-MIC-SPEC.md),
+nothing built.
+
+**The idea.** The ReSpeaker array on the Pi is a better microphone than any laptop's,
+and it sits on a desk shared by several machines. Make it selectable from every
+desktop shell, so a docked laptop with its lid closed, a Linux tower and a Windows box
+all dictate through the same microphone. Optional: the system microphone stays the
+default.
+
+**Decision.** The desk mic is **a source in the shell, not a feature of the core.**
+Selecting it changes where the shell's frames come from — a ZeroMQ subscription to the
+Pi instead of a sound card — and nothing downstream: same socket, same frames, same
+local STT. AD-16 unchanged: a microphone on another machine is still a device the
+platform layer owns.
+
+* **The Pi needs a new, ungated topic.** The existing `b"audio"` topic is the
+  always-on recorder's, gated by a detector. Dictation needs every frame — the audio
+  under a held key, and the silence that ends a toggle turn — so the desk mic is a
+  second topic, `b"pcm"`, with a frame counter for gap detection.
+* **Transcription stays on each desktop.** The Pi transcribing and sending text was
+  considered and rejected for now: a Pi 4B is slower than realtime on `base.en`, each
+  desktop has a faster CPU or a GPU, and if the Pi disappears every desktop falls back
+  to its own microphone instead of losing dictation.
+* **Push-to-talk needs no arbitration**: every machine can subscribe, and only the one
+  whose key is held arms a turn. Wake word does need it and is out of scope until
+  someone wants it.
+* **Encrypted by default** (CurveZMQ or a WireGuard-only bind), because `b"pcm"` is
+  the room's audio. Desktops connect out, so macOS shows no incoming-connection
+  prompt.
+
+**Rejected:** the core subscribing to the Pi itself (device code in the core, AD-16
+reversed); reusing the gated `b"audio"` topic (no silence, so turns never end);
+a thin client per desktop with the Pi transcribing (above).
+
 ---
 
 ## 8. Relationship to the 2026-07-06 architecture review
@@ -1768,6 +1933,7 @@ That review set four priorities. Their status, and how this roadmap interacts:
 
 ---
 
-*Last updated 2026-09-06 (AD-23 amended: speaker identification is not a reason to hold the
+*Last updated 2026-12-05 (AD-24: the Linux shell; AD-25 proposed: the desk mic). Previously
+2026-09-06 (AD-23 amended: speaker identification is not a reason to hold the
 microphone open; the shell writes a silence tail before closing it).
 Amend decisions in place; do not delete rationale.*

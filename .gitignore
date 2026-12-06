@@ -83,3 +83,6 @@ crates/*/target/
 
 # Voice trial recordings — real people, never committed (tools/record-voice-trial.sh)
 trial/
+
+# Linux shell build output
+apps/raneen-linux/target/

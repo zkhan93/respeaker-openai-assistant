@@ -1,0 +1,46 @@
+/* The pill. Dark in both themes on purpose: it floats over arbitrary
+ * windows, and a dark, slightly translucent capsule reads on light and dark
+ * content alike — the same choice GNOME's own OSDs make. */
+
+.raneen-pill {
+  background-color: rgba(24, 24, 27, 0.94);
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  border-radius: 999px;
+  /* Wider on the right than the left only by the bars' own breathing
+   * room, so mark + bars sit as one centred group. */
+  padding: 7px 16px 7px 7px;
+  spacing: 12px;
+  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.38);
+  color: #ffffff;
+}
+
+.raneen-mark {
+  width: 32px;
+  height: 32px;
+  border-radius: 16px;
+  background-gradient-direction: vertical;
+  background-gradient-start: #f7994a;
+  background-gradient-end: #e0711c;
+}
+
+.raneen-mark-icon {
+  icon-size: 20px;
+  color: #ffffff;
+}
+
+.raneen-bars {
+  spacing: 3px;
+  height: 24px;
+}
+
+.raneen-bar {
+  width: 4px;
+  height: 4px;
+  border-radius: 2px;
+  background-color: #f58b2e;
+}
+
+.raneen-pill.error .raneen-mark {
+  background-gradient-start: #e01b24;
+  background-gradient-end: #a51d2d;
+}

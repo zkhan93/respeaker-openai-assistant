@@ -1,0 +1,56 @@
+[package]
+name = "raneen-linux"
+# One version line for every platform: the git tag. A release stamps the tag
+# into the build (RANEEN_VERSION, see scripts/build-deb.sh), exactly as the
+# macOS job stamps Info.plist, so this number only shows in local builds — and
+# is kept at the latest released tag so those agree with the Mac app too.
+version = "0.5.1"
+edition = "2021"
+description = "Raneen for Linux: the GTK shell around raneen-core. Owns the microphone, the shortcut, the tray and text insertion; the core turns sound into text."
+publish = false
+
+# Not a member of a workspace with `crates/raneen-core`, on purpose. The core
+# is spawned as a child process speaking protocol/README.md (AD-15, AD-24), so
+# this crate must not be able to `use raneen_core::…` even by accident: a shell
+# that links the core can quietly depend on behaviour the conformance suite
+# never sees.
+
+[[bin]]
+name = "raneen"
+path = "src/main.rs"
+
+[dependencies]
+# Feature floors are what the code uses — GTK 4.12 (`load_from_string`),
+# libadwaita 1.5 (`AboutDialog`) — not what this machine has, so it builds on
+# Ubuntu 24.04 LTS and Debian 13 as well as the latest GNOME.
+gtk = { package = "gtk4", version = "0.11", features = ["v4_12"] }
+adw = { package = "libadwaita", version = "0.9", features = ["v1_5"] }
+gst = { package = "gstreamer", version = "0.25" }
+gst_app = { package = "gstreamer-app", version = "0.25" }
+# Portals (GlobalShortcuts for the key, RemoteDesktop for typing). The
+# `async-io` runtime rather than the default tokio: zbus then drives its own
+# small executor thread and our futures run on GLib's main context, so the
+# shell carries no second async runtime alongside GLib's.
+ashpd = { version = "0.14", default-features = false, features = [
+    "async-io",
+    "global_shortcuts",
+    "remote_desktop",
+    # remote_desktop does not compile without it (it shares stream types).
+    "screencast",
+    "gtk4",
+] }
+# The tray: StatusNotifierItem over D-Bus. `blocking` gives a handle that is
+# safe to update from the GTK thread; `async-io` for the same reason as ashpd.
+ksni = { version = "0.3", default-features = false, features = ["blocking", "async-io"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+async-channel = "2"
+# Model downloads, on a worker thread. Sync, like the core's own HTTP.
+ureq = "3"
+sha2 = "0.11"
+futures-util = "0.3.34"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true

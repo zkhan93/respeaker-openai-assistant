@@ -266,6 +266,64 @@ child in its own group so the clean-shutdown path is actually exercised.
 
 ---
 
+## The Linux shell (Wayland, GNOME)
+
+### Typing while the shortcut is held turns letters into shortcuts
+
+The RemoteDesktop portal posts key symbols into the **same** keyboard state as
+the physical keys. With the dictation shortcut's Super still held, every typed
+letter arrives as Super+letter, and Super+L locks the screen. It happened on the
+first day: a hold ran past `--max-seconds`, the core sent a 30 s transcript
+mid-turn, the shell typed it at once, and the screen locked. The lock then ended
+the keyboard session, `xdg-desktop-portal-gnome` segfaulted on the stale session
+(a GNOME bug), and the key release never arrived, so the turn — and the
+microphone — stayed open for 18 minutes. It looked like "GNOME crashed".
+
+The fix is in the shell, not the core: transcripts arriving while the key is
+held are queued and typed 400 ms after release. The 400 ms is there because the
+portal reports release when the *first* key of the combination comes up, and the
+modifiers can follow a moment later. The shell also ends any open turn when
+`org.gnome.ScreenSaver` reports the lock, and reconnects the keyboard silently
+with the restore token afterwards.
+
+### GNOME 50's GlobalShortcuts portal is version 1
+
+`ConfigureShortcuts` needs version 2 and fails with "requires version 2". On
+GNOME, every app's global shortcuts are listed and rebindable in Settings ›
+Keyboard › View and Customize Shortcuts, so "Change…" opens that instead.
+
+### `org.gnome.Shell.Extensions` lives at `/org/gnome/Shell/Extensions`
+
+Older docs and code use `/org/gnome/Shell`, which on GNOME 50 answers "Object
+does not exist". `GetExtensionInfo` for a uuid the shell has never loaded returns
+an empty dictionary, not an error — and the shell only scans for new extensions
+at login, so "installed but not loaded yet" looks exactly like "not installed".
+
+### GNOME Shell extensions: four ways to look installed and not run
+
+Found on the first install of the indicator extension, each looking the same
+from outside — a switch that flips and never turns on:
+
+* **`addTopChrome()` parameters change between releases.** GNOME 50 accepts only
+  `trackFullscreen` and `affectsStruts`, and *throws* on anything else
+  (`Unrecognized parameter "affectsInputRegion"`), so `enable()` failed and the
+  extension sat in state ERROR. A non-reactive overlay should not be chrome at
+  all: GNOME's own OSDs just do `Main.uiGroup.add_child()`.
+* **The code is cached until logout.** The shell `import()`s `extension.js` by
+  URI once per session; disabling and enabling again reuses the old module. An
+  updated extension needs a fresh login before its fix is visible.
+* **New extensions are discovered only at login** on Wayland (above).
+* **`disable-user-extensions` overrides every per-extension switch.** With the
+  Extensions app's top-level "Use Extensions" off, an extension's own toggle
+  still flips. The app reads `UserExtensionsEnabled` from the shell and says so.
+
+To test an extension without logging out, run a throwaway shell:
+`dbus-run-session -- gnome-shell --headless --virtual-monitor 1280x800
+--wayland-display wayland-test --no-x11`, with `XDG_DATA_HOME` pointing at a
+scratch copy and `GSETTINGS_BACKEND=memory` so it cannot touch real settings.
+That is how the pill's three states were checked before asking anyone to log
+out again.
+
 ## Packaging and tooling
 
 ### `cargo test` does not refresh `target/release/<bin>`
@@ -334,6 +392,17 @@ the memory was in Swift, not Python; the head corruption came from the tail; the
 helpers against identical fixtures. It found a real divergence on its first run
 (the Python helper missing the first ~320 ms while its pipeline warmed up). This
 only works while both implementations exist.
+
+### `GGML_NATIVE=OFF` turns AVX2 on
+
+Easy to assume "not tuned to this machine" means "safe on every machine". In
+the ggml that whisper-rs-sys 0.15 vendors, it means the opposite: with native
+off, `GGML_SSE42`, `GGML_AVX`, `GGML_AVX2`, `GGML_BMI2`, `GGML_FMA` and
+`GGML_F16C` all *default to ON* (`INS_ENB` in ggml's CMakeLists.txt). The Linux
+core built with the repository's settings contained about 50,000 ymm
+instructions — an x86-64-v3 binary that would SIGILL without AVX2. Found while
+setting up the `.deb`, before anything shipped. `build-deb.sh` sets each flag
+explicitly per level and checks the result by disassembly.
 
 ### CPU ISA selection happens at different times in different runtimes
 
