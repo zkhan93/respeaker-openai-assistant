@@ -26,7 +26,9 @@ fetch() {
   echo "  get   $name"
   # A partial download is worse than none: it fails at model-load time
   # with a protobuf error that reads like a corrupt build.
-  curl -fsSL -o "$DEST/$name.part" "$RELEASE/$name"
+  # Retried, including on DNS failures: a runner that could not resolve the
+  # download host for a moment once failed a whole release (v0.6.0, macOS).
+  curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors -o "$DEST/$name.part" "$RELEASE/$name"
   mv "$DEST/$name.part" "$DEST/$name"
 }
 

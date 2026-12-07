@@ -248,7 +248,8 @@ jobs:
         if: steps.model.outputs.cache-hit != 'true'
         run: |
           mkdir -p ~/.cache/raneen/models
-          curl -sL -o ~/.cache/raneen/models/ggml-base.en-q5_1.bin \
+          # -f: an HTTP error must fail here, not be saved as the model.
+          curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors -o ~/.cache/raneen/models/ggml-base.en-q5_1.bin \
             https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.en-q5_1.bin
 
       # ~3.5 MB of ONNX, cached on the fetch script so a change to which

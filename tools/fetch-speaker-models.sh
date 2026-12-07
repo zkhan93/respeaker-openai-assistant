@@ -24,7 +24,8 @@ else
   echo "  get   campplus.onnx  (29 MB)"
   # A partial download fails later at model-load time with a protobuf
   # error that reads like a corrupt build, so never leave one in place.
-  curl -fsSL --progress-bar -o "$DEST/campplus.onnx.part" "$RELEASE/$SOURCE_NAME"
+  # Retried, including on DNS failures (see fetch-wakeword-models.sh).
+  curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors --progress-bar -o "$DEST/campplus.onnx.part" "$RELEASE/$SOURCE_NAME"
   mv "$DEST/campplus.onnx.part" "$DEST/campplus.onnx"
 fi
 
