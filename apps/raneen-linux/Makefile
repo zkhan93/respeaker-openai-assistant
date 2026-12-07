@@ -87,7 +87,14 @@ uninstall:
 	-rmdir $(LIBDIR) 2>/dev/null
 	rm -f $(APPDIR)/$(APP_ID).desktop
 	rm -f $(ICONDIR)/scalable/apps/$(APP_ID).svg $(ICONDIR)/symbolic/apps/$(APP_ID)-symbolic.svg
-	-gnome-extensions disable $(EXT_UUID) 2>/dev/null
+	@# Enabling is tracked by uuid, not by copy: disabling here would also
+	@# switch off the copy the .deb installed. Only disable when this user
+	@# copy is the only one.
+	@if [ ! -d /usr/share/gnome-shell/extensions/$(EXT_UUID) ]; then \
+	  gnome-extensions disable $(EXT_UUID) 2>/dev/null || true; \
+	else \
+	  echo "Keeping the indicator extension enabled: the installed package provides it."; \
+	fi
 	rm -f $(addprefix $(EXTDIR)/,$(EXT_FILES))
 	-rmdir $(EXTDIR) 2>/dev/null
 

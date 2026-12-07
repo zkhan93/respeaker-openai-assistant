@@ -19,8 +19,12 @@ sudo apt install ./raneen_*_amd64.deb
 ```
 
 `apt` pulls in GTK, libadwaita and GStreamer. If you previously ran
-`make install`, run `make uninstall` first: the copy in `~/.local` takes
-precedence over the package.
+`make install`, run `make uninstall` first. Otherwise the copy in `~/.local`
+wins: its launcher overrides the package's (same app id), `~/.local/bin` comes
+first on `PATH`, and you get the old build, which is what made a fresh 0.6.0
+install report 0.1.0 in About. `raneen --version` says which one you are
+running (the dev copy predates the flag). `make uninstall` leaves the indicator
+extension enabled when the package provides it.
 
 To build the same package yourself, run `make deb`. It builds the core once per
 x86-64 level, so the first build takes a while. `docs/RELEASING.md` explains why.
