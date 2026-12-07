@@ -204,6 +204,23 @@ arguments to:
 --apple-id "$NOTARY_APPLE_ID" --password "$NOTARY_PASSWORD" --team-id "$NOTARY_TEAM_ID"
 ```
 
+#### When notarisation fails
+
+The step reports Apple's verdict as a job **annotation** as well as in the log,
+because annotations are readable without signing in to GitHub and logs are
+not. When Apple judged the app and rejected it, a second annotation quotes
+Apple's notarisation log, naming the file and the rule it broke.
+
+- **`HTTP status code: 403. A required agreement is missing or has expired.`**
+  Not a code or signing problem. The Apple Developer Program membership has
+  lapsed, or Apple published an updated program agreement that the account
+  holder has not accepted yet. Renew the membership or accept the agreement at
+  developer.apple.com/account, then release again. This stopped v0.6.0 on
+  2026-12-06, after every test had passed and the app was signed.
+- **`status Invalid`**: Apple examined the DMG and refused it. The second
+  annotation says why, usually an unsigned nested binary or a missing
+  hardened-runtime flag.
+
 ---
 
 ## Why notarisation is not optional

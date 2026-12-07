@@ -260,18 +260,53 @@ jobs:
           KEY="$RUNNER_TEMP/AuthKey.p8"
           echo "$NOTARY_PRIVATE_KEY" | base64 --decode > "$KEY"
 
+          AUTH=(--key "$KEY" --key-id "$NOTARY_KEY_ID" --issuer "$NOTARY_ISSUER_ID")
+
+          # Whatever goes wrong is reported as an *annotation* as well as in
+          # the log. Annotations are readable without signing in to GitHub;
+          # logs are not. v0.6.0's first notarisation failure said only "exit
+          # code 1" to anyone not signed in, and the reason sat behind a login.
+          report() { # report <title> <text>
+            local text
+            text=$(printf '%s' "$2" | tr '\n' ' ' | sed 's/%/%25/g' | cut -c1-900)
+            echo "::error title=$1::$text"
+          }
+
           # --wait blocks until Apple answers, which is usually a minute or
           # two. Failing here rather than publishing an unnotarised artefact
           # is the entire point.
-          xcrun notarytool submit build/Raneen.dmg \
-            --key "$KEY" \
-            --key-id "$NOTARY_KEY_ID" \
-            --issuer "$NOTARY_ISSUER_ID" \
-            --wait
+          set +e
+          OUT=$(xcrun notarytool submit build/Raneen.dmg "${AUTH[@]}" \
+                  --wait --output-format json 2>&1)
+          RC=$?
+          set -e
+          echo "$OUT"
+          JSON=$(printf '%s\n' "$OUT" | grep '^{' | tail -1)
+          ID=$(printf '%s' "$JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("id",""))' 2>/dev/null || true)
+          STATUS=$(printf '%s' "$JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("status",""))' 2>/dev/null || true)
+          echo "notarisation: id=${ID:-none} status=${STATUS:-none} exit=$RC"
+          if [ "$RC" -ne 0 ] || [ "$STATUS" != "Accepted" ]; then
+            # Apple's own explanation: which file, which rule. Only exists
+            # once a submission got as far as being judged.
+            if [ -n "$ID" ]; then
+              LOG=$(xcrun notarytool log "$ID" "${AUTH[@]}" 2>&1 || true)
+              echo "$LOG"
+              report "Apple's notarisation log" "$(printf '%s' "$LOG" | grep -E '"(message|path|issues)"' | head -12)"
+            fi
+            report "Notarisation failed (status ${STATUS:-none}, exit $RC)" "$(printf '%s' "$OUT" | tail -6)"
+            rm -f "$KEY"
+            exit 1
+          fi
 
           # Staple the ticket into the DMG so Gatekeeper does not need the
           # network to verify it — a first launch on a plane should work.
-          xcrun stapler staple build/Raneen.dmg
+          if ! STAPLE=$(xcrun stapler staple build/Raneen.dmg 2>&1); then
+            echo "$STAPLE"
+            report "Stapling failed" "$(printf '%s' "$STAPLE" | tail -4)"
+            rm -f "$KEY"
+            exit 1
+          fi
+          echo "$STAPLE"
           rm -f "$KEY"
 
       # The real check: what Gatekeeper itself thinks, on a machine that is
