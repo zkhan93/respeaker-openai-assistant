@@ -63,8 +63,10 @@ pub enum Msg {
     Toast(String),
     /// GNOME's screen lock went on (true) or off (false).
     ScreenLock(bool),
-    /// The desktop ended the keyboard-control session.
-    KeyboardClosed,
+    /// The desktop ended this keyboard-control session: a screen lock, or
+    /// the user pressing Stop on the remote-desktop indicator in the top bar.
+    KeyboardClosed(Rc<Keyboard>),
+    Quit,
     SetIndicator(bool),
     EnableIndicator,
 }
@@ -110,6 +112,11 @@ struct State {
     keyboard: Rc<RefCell<Option<Rc<Keyboard>>>>,
     keyboard_error: Option<String>,
     keyboard_asking: bool,
+    /// The user stopped keyboard control from the desktop's own menu. Until
+    /// they choose "Turn Back On", nothing reconnects it — not even silently
+    /// with the restore token, which would put the indicator they just
+    /// dismissed straight back in the top bar.
+    keyboard_revoked: bool,
     downloads: HashMap<String, Arc<AtomicBool>>,
     download_state: HashMap<String, DownloadState>,
     crashes: Vec<Instant>,
@@ -176,6 +183,7 @@ impl Controller {
                 keyboard: keyboard.clone(),
                 keyboard_error: None,
                 keyboard_asking: false,
+                keyboard_revoked: false,
                 downloads: HashMap::new(),
                 download_state: HashMap::new(),
                 crashes: Vec::new(),
@@ -431,7 +439,30 @@ impl Controller {
             Msg::SetRunInBackground(on) => self.update_settings(|s| s.run_in_background = on),
             Msg::AllowTyping => {
                 let c = self.clone();
-                glib::spawn_future_local(async move { c.connect_keyboard().await });
+                glib::spawn_future_local(async move {
+                    let had_token = c.state.borrow().settings.remote_desktop_token.is_some();
+                    c.connect_keyboard().await;
+                    // The user asked, so a dialog is welcome now. If the
+                    // stored token no longer restores (GNOME may drop it when
+                    // the session is stopped from its menu), `connect_keyboard`
+                    // has just forgotten it: ask again, which shows GNOME's
+                    // dialog, rather than making them press the button twice.
+                    let granted = c.state.borrow().keyboard.borrow().is_some();
+                    if had_token && !granted {
+                        c.connect_keyboard().await;
+                    }
+                    // Still refused after a Stop: the question stands, so
+                    // ask it again rather than leave a Raneen that hears but
+                    // cannot type.
+                    let (granted, revoked, asking) = {
+                        let s = c.state.borrow();
+                        let granted = s.keyboard.borrow().is_some();
+                        (granted, s.keyboard_revoked, s.keyboard_asking)
+                    };
+                    if revoked && !granted && !asking {
+                        c.ask_after_keyboard_stopped();
+                    }
+                });
             }
             Msg::ConfigureShortcut => {
                 let shortcuts = self.state.borrow().shortcuts.clone();
@@ -453,13 +484,8 @@ impl Controller {
             }
             Msg::Toast(text) => self.ui.toast(&text),
             Msg::ScreenLock(locked) => self.on_screen_lock(locked),
-            Msg::KeyboardClosed => {
-                eprintln!(
-                    "raneen: the desktop ended keyboard control; will reconnect on the next phrase"
-                );
-                let shared = self.state.borrow().keyboard.clone();
-                *shared.borrow_mut() = None;
-            }
+            Msg::KeyboardClosed(closed) => self.on_keyboard_closed(&closed),
+            Msg::Quit => self.quit(),
             Msg::SetIndicator(on) => {
                 self.update_settings(|s| s.floating_indicator = on);
                 self.indicator.set_enabled(on);
@@ -539,6 +565,81 @@ impl Controller {
         let shared = self.state.borrow().keyboard.clone();
         *shared.borrow_mut() = None;
         self.indicator.update("idle", "", 0.0);
+    }
+
+    /// A keyboard session ended. Two causes look identical on the wire:
+    ///
+    /// * **A screen lock.** Not a decision anyone made, so reconnect silently
+    ///   with the restore token on the next phrase, as before.
+    /// * **The user pressed Stop** on GNOME's remote-desktop indicator. That
+    ///   is a decision, and reconnecting silently would overrule it — the
+    ///   indicator would be back the moment they spoke. Typing is what
+    ///   Raneen is for, so ask: turn it back on, or quit.
+    ///
+    /// The lock is told apart by the ScreenSaver signal, which the one-second
+    /// delay in `connect_keyboard` gives time to arrive.
+    fn on_keyboard_closed(self: &Rc<Self>, closed: &Rc<Keyboard>) {
+        let shared = self.state.borrow().keyboard.clone();
+        // A newer session has already replaced this one: nothing ended.
+        let replaced = shared
+            .borrow()
+            .as_ref()
+            .is_some_and(|k| !Rc::ptr_eq(k, closed));
+        if replaced {
+            return;
+        }
+        *shared.borrow_mut() = None;
+        if self.state.borrow().locked {
+            eprintln!(
+                "raneen: the screen lock ended keyboard control; will reconnect on the next phrase"
+            );
+            return;
+        }
+        eprintln!(
+            "raneen: keyboard control was stopped from the desktop; asking before reconnecting"
+        );
+        {
+            let mut s = self.state.borrow_mut();
+            if s.keyboard_revoked {
+                return; // already asking
+            }
+            s.keyboard_revoked = true;
+            s.keyboard_error = Some("Turned off from the system menu".into());
+            // Held-back text stays in the window's history; it is not typed.
+            s.pending_typing.clear();
+        }
+        self.refresh_keyboard();
+        self.ask_after_keyboard_stopped();
+    }
+
+    /// Two choices, and no way to dismiss the question without picking one:
+    /// a Raneen that listens but cannot type is not a state the user chose.
+    fn ask_after_keyboard_stopped(self: &Rc<Self>) {
+        let dialog = adw::AlertDialog::builder()
+            .heading("Raneen can’t type without keyboard access")
+            .body("Keyboard access was turned off from the system menu. Raneen needs it to type what you say into your windows.")
+            .can_close(false)
+            .build();
+        dialog.add_responses(&[("quit", "Quit Raneen"), ("allow", "Turn Back On")]);
+        dialog.set_response_appearance("allow", adw::ResponseAppearance::Suggested);
+        dialog.set_default_response(Some("allow"));
+        let tx = self.tx.clone();
+        dialog.connect_response(None, move |dialog, response| {
+            // `can_close(false)` blocks every close, including the one a
+            // response normally triggers: without this the dialog stays up
+            // after "Turn Back On" has already reconnected.
+            dialog.force_close();
+            let msg = if response == "allow" {
+                Msg::AllowTyping
+            } else {
+                Msg::Quit
+            };
+            let _ = tx.send_blocking(msg);
+        });
+        // Running in the background leaves the window hidden; the question
+        // needs somewhere to appear.
+        self.ui.window.present();
+        dialog.present(Some(&self.ui.window));
     }
 
     fn update_settings(&self, f: impl FnOnce(&mut Settings)) {
@@ -846,6 +947,11 @@ impl Controller {
         if locked {
             return;
         }
+        if self.state.borrow().keyboard_revoked {
+            self.ui
+                .toast("Typing is off — the transcript is here, ready to copy");
+            return;
+        }
         if !granted && !can_reconnect {
             self.ui
                 .toast("Typing is not allowed yet — see Dictation › Keyboard access");
@@ -897,6 +1003,9 @@ impl Controller {
     async fn type_now(self: &Rc<Self>, text: &str) {
         let mut remaining: String = text.to_string();
         for attempt in 0..2 {
+            if self.state.borrow().keyboard_revoked {
+                return;
+            }
             let current = self.state.borrow().keyboard.borrow().clone();
             let keyboard = match current {
                 Some(k) => k,
@@ -922,7 +1031,14 @@ impl Controller {
                     *shared.borrow_mut() = None;
                     if attempt == 1 {
                         self.ui.toast(&format!("Could not type: {err}"));
+                        return;
                     }
+                    // The usual reason typing fails mid-text is that the
+                    // session just ended, and reconnecting at once would undo
+                    // a Stop the user pressed a moment ago. `KeyboardClosed`
+                    // arrives a second after the close (see
+                    // `connect_keyboard`); wait past it and let it decide.
+                    glib::timeout_future(Duration::from_millis(1500)).await;
                 }
             }
         }
@@ -1106,21 +1222,21 @@ impl Controller {
                 *shared.borrow_mut() = Some(keyboard.clone());
                 {
                     let tx = self.tx.clone();
-                    let shared = shared.clone();
                     glib::spawn_future_local(async move {
                         keyboard.closed().await;
-                        // Only if it is still the current one: a newer
-                        // session may already have replaced it.
-                        let current = shared
-                            .borrow()
-                            .as_ref()
-                            .is_some_and(|k| Rc::ptr_eq(k, &keyboard));
-                        if current {
-                            let _ = tx.send(Msg::KeyboardClosed).await;
-                        }
+                        // A screen lock ends the session too, and GNOME's
+                        // ActiveChanged comes from another sender, so it may
+                        // arrive just after this. Wait for it: a lock must
+                        // never be mistaken for the user pressing Stop.
+                        glib::timeout_future(Duration::from_secs(1)).await;
+                        let _ = tx.send(Msg::KeyboardClosed(keyboard)).await;
                     });
                 }
-                self.state.borrow_mut().keyboard_error = None;
+                {
+                    let mut s = self.state.borrow_mut();
+                    s.keyboard_error = None;
+                    s.keyboard_revoked = false;
+                }
                 if token.is_some() {
                     self.update_settings(|s| s.remote_desktop_token = token);
                 }
