@@ -34,6 +34,7 @@ ICONDIR    := $(PREFIX)/share/icons/hicolor
 EXT_UUID   := raneen-indicator@nexuscraftlabs.com
 EXT_SRC    := gnome-extension/$(EXT_UUID)
 EXTDIR     := $(HOME)/.local/share/gnome-shell/extensions/$(EXT_UUID)
+PKG_EXTDIR := /usr/share/gnome-shell/extensions/$(EXT_UUID)
 EXT_FILES  := metadata.json extension.js stylesheet.css raneen-symbolic.svg
 
 .PHONY: all core shell run preview install extension uninstall check deb clean
@@ -68,8 +69,21 @@ install: all
 # Enabled through the shell when it already knows the extension; otherwise
 # added to `enabled-extensions`, because GNOME on Wayland only discovers new
 # extensions at login — the first install needs one log out and in.
+#
+# When the .deb already ships this exact extension, do not *create* a user
+# copy: one with the same uuid makes GNOME Shell switch to it mid-session, and
+# that half-reload left the pill drawn with no stylesheet (a transparent
+# background) until the next login. Never delete an existing user copy here
+# either: the running shell may be loaded from it, and pulling its files out
+# from under it takes the stylesheet away until the next login — which is what
+# the first version of this rule did. A copy that differs from the package's
+# (you are working on the extension) is installed as before.
 extension:
 	@command -v gnome-shell >/dev/null || { echo "No GNOME Shell; skipping the indicator extension."; exit 0; }; \
+	if [ ! -d $(EXTDIR) ] && [ -d $(PKG_EXTDIR) ] && diff -rq $(EXT_SRC) $(PKG_EXTDIR) >/dev/null 2>&1; then \
+	  echo "Indicator extension: using the installed package's identical copy."; \
+	  exit 0; \
+	fi; \
 	for f in $(EXT_FILES); do install -Dm644 $(EXT_SRC)/$$f $(EXTDIR)/$$f; done; \
 	if gnome-extensions enable $(EXT_UUID) 2>/dev/null; then \
 	  echo "Indicator extension updated and enabled."; \
