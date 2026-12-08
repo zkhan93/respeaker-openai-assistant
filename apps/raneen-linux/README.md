@@ -73,12 +73,33 @@ has no in-app dialog for it.
 | --- | --- |
 | Home | Status (ready, listening, transcribing), the shortcut, and this session's transcripts, with copy buttons |
 | Dictation | Shortcut, trigger mode, typing, the floating indicator, start/stop sounds, timing, keep running in the background |
-| Microphone | Input device and a live level meter. The microphone is open only while Raneen is listening (AD-23) |
+| Commands | Voice commands (AD-26): the command word, **Try** (say it, see what it heard and matched, teach what it missed), the commands file and what each command runs, the optional LLM fallback |
+| Microphone | Input device and a live level meter. The microphone is open only while Raneen is listening (AD-23) — which, with the command word on, is always |
 | Models | The pinned catalogue (AD-21): download, cancel, and choose a model. Every download is checked against its SHA-256 |
 
 The tray icon (StatusNotifierItem) shows the same states. Ubuntu shows it out
 of the box. Plain GNOME needs the AppIndicator extension, so the window can do
 everything the tray can.
+
+## Voice commands
+
+Say the command word (Hey Jarvis by default), then a command: "Hey Jarvis,
+switch the keyboard and mouse and right desktop to linux". The core matches it
+against `~/.config/raneen/commands.json` and the app runs that command's
+`run` line with `sh -c`, its slots in the environment —
+`RANEEN_TARGET=linux`, `RANEEN_DEVICES=keyboard,mouse,right_monitor`,
+`RANEEN_MACHINE=<this computer>`. Nothing is typed.
+
+The first time commands are switched on, the app writes a starter file (the
+desk example: a KVM switch, volume, screen lock) and downloads the command
+word, about 3 MB, pinned by SHA-256 like the models. Hold-to-talk dictation is
+unchanged: the key dictates, the word issues commands.
+
+Every computer hears the same command, so one file copied to each works: the
+script decides what this machine does — see `examples/commands/kvm-switch.sh`,
+where the machine being switched *to* does nothing and the one giving the
+devices away switches. The format is in `protocol/README.md`, "Voice commands";
+`raneen-core commands check <file>` validates one.
 
 ## Differences from the Mac
 
@@ -120,6 +141,9 @@ Add `ADW_DEBUG_COLOR_SCHEME=prefer-dark` to see dark mode.
 | | |
 | --- | --- |
 | `~/.config/raneen/settings.json` | settings (the analogue of the Mac's `raneen.*` defaults) |
+| `~/.config/raneen/commands.json` | voice commands, their phrases and scripts — yours to edit |
+| `~/.config/raneen/commands.learned.json` | phrasings learned on the Try screen or from the LLM fallback, written by the core |
+| `~/.cache/raneen/wakeword/` | the command word's openWakeWord models, shared with the core's own search |
 | `~/.cache/raneen/models/` | whisper models, shared with the core's own default search |
 | `~/.local/state/raneen/core.log` | the core's stderr for the current run |
 | `$XDG_RUNTIME_DIR/raneen-<pid>.sock` | the audio socket, while running |
@@ -140,3 +164,4 @@ overrides where models are kept. Both work the same way as on the Mac.
 | `src/indicator.rs`, `gnome-extension/` | the floating pill: a D-Bus signal from the app, drawn by a shell extension |
 | `src/config.rs` | settings and the argv they become, kept in step with `HelperConfig.swift` |
 | `src/catalog.rs`, `src/download.rs` | the model catalogue and verified downloads |
+| `src/commands.rs`, `src/commands_page.rs` | voice commands: the wake-word catalogue, running a command's script, the Commands pane |

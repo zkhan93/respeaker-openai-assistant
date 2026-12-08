@@ -9,7 +9,8 @@
 
 use crate::audio::{self, Capture, Earcon};
 use crate::catalog;
-use crate::config::{Insertion, Settings, Trigger};
+use crate::commands;
+use crate::config::{CommandArgs, Insertion, Settings, Trigger};
 use crate::download::{self, Progress};
 use crate::helper::{self, AudioSocket, Helper, HelperMsg};
 use crate::indicator::{self, Indicator};
@@ -69,6 +70,16 @@ pub enum Msg {
     Quit,
     SetIndicator(bool),
     EnableIndicator,
+    // Voice commands (AD-26).
+    SetCommandsEnabled(bool),
+    SetCommandWord(String),
+    DownloadWakeWord(String),
+    SetMachineName(String),
+    SetCommandLlm(String, String),
+    TryCommand,
+    TeachCommand(String, String),
+    UnlearnCommand(String, String),
+    OpenCommandsFile,
 }
 
 /// Development switches, for looking at the window without side effects.
@@ -490,6 +501,56 @@ impl Controller {
                 self.update_settings(|s| s.floating_indicator = on);
                 self.indicator.set_enabled(on);
             }
+            Msg::SetCommandsEnabled(on) => {
+                self.update_settings(|s| s.commands_enabled = on);
+                if on {
+                    if let Err(err) = commands::ensure_file() {
+                        self.ui
+                            .toast(&format!("Could not create the commands file: {err}"));
+                    }
+                    self.download_word_if_missing();
+                }
+                self.refresh_commands();
+                self.schedule_restart();
+            }
+            Msg::SetCommandWord(name) => {
+                self.update_settings(|s| s.command_word = name);
+                if self.state.borrow().settings.commands_enabled {
+                    self.download_word_if_missing();
+                    self.schedule_restart();
+                }
+                self.refresh_commands();
+            }
+            Msg::DownloadWakeWord(name) => self.start_word_download(&name),
+            Msg::SetMachineName(name) => {
+                self.update_settings(|s| s.machine_name = name.trim().to_string());
+                let machine = self.state.borrow().settings.machine();
+                self.ui.toast(&format!(
+                    "Scripts on this computer see RANEEN_MACHINE={machine}"
+                ));
+            }
+            Msg::SetCommandLlm(url, model) => {
+                self.update_settings(|s| {
+                    s.command_llm_url = url.trim().to_string();
+                    s.command_llm_model = model.trim().to_string();
+                });
+                if self.state.borrow().settings.commands_enabled {
+                    self.schedule_restart();
+                }
+            }
+            Msg::TryCommand => self.try_command(),
+            Msg::TeachCommand(command, text) => {
+                self.command(Command::Teach { command, text });
+            }
+            Msg::UnlearnCommand(command, phrase) => {
+                self.command(Command::Unlearn { command, phrase });
+            }
+            Msg::OpenCommandsFile => match commands::ensure_file() {
+                Ok(path) => crate::commands_page::open_file(self.ui.window.upcast_ref(), &path),
+                Err(err) => self
+                    .ui
+                    .toast(&format!("Could not create the commands file: {err}")),
+            },
             Msg::EnableIndicator => {
                 let c = self.clone();
                 glib::spawn_future_local(async move {
@@ -709,8 +770,9 @@ impl Controller {
             s.armed = false;
             s.turn_open = false;
             let socket = s.socket.path().display().to_string();
+            let commands = command_args(&s.settings);
             (
-                s.settings.argv(Some(&model), &socket),
+                s.settings.argv(Some(&model), &socket, commands.as_ref()),
                 s.generation,
                 self.tx.clone(),
             )
@@ -726,6 +788,7 @@ impl Controller {
         match Helper::spawn(&binary, &argv, generation, htx) {
             Ok(helper) => {
                 self.state.borrow_mut().helper = Some(helper);
+                self.refresh_commands();
                 self.ui.set_starting("Loading the speech model…");
                 self.set_tray(Look::Idle, "Starting…");
             }
@@ -838,6 +901,10 @@ impl Controller {
                 self.ui.set_engine(&format!("Running {engine} · {model}"));
                 self.clear_problem();
                 self.show_idle();
+                self.refresh_commands();
+                if self.state.borrow().settings.commands_enabled {
+                    self.command(Command::ListCommands);
+                }
                 // AD-23: continuous only when a feature needs continuous
                 // audio — here, only "whenever I speak".
                 if self.wants_continuous() {
@@ -861,8 +928,172 @@ impl Controller {
                 eprintln!("raneen: core error: {message}");
                 self.ui.toast(&message);
             }
+            Event::Command {
+                name,
+                slots,
+                text,
+                via,
+                shape,
+                trial,
+            } => {
+                if trial {
+                    self.ui
+                        .commands
+                        .show_match(&text, &name, &slots, &via, &shape);
+                } else {
+                    self.run_command(&name, &slots, &text);
+                }
+            }
+            Event::CommandUnmatched {
+                text,
+                detail,
+                shape,
+                trial,
+                ..
+            } => {
+                if trial {
+                    self.ui.commands.show_unmatched(&text, &detail, &shape);
+                } else if !text.trim().is_empty() {
+                    self.ui
+                        .toast(&format!("Heard “{}” — not a command", text.trim()));
+                }
+            }
+            Event::Commands(listing) => self.ui.commands.set_listing(&listing),
             Event::Pong { .. } | Event::Bye | Event::Other(_) => {}
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // Voice commands (AD-26)
+    // -----------------------------------------------------------------------
+
+    /// A command the core recognised: run its script, with the slots in the
+    /// environment. Every machine hears the same command; the script knows
+    /// which machine it is on (`RANEEN_MACHINE`) and decides.
+    fn run_command(&self, name: &str, slots: &serde_json::Value, text: &str) {
+        let described = commands::describe_slots(slots);
+        let summary = if described.is_empty() {
+            name.to_string()
+        } else {
+            format!("{name} · {described}")
+        };
+        eprintln!("raneen: command {summary} ({text:?})");
+        let Some(script) = commands::script_for(name) else {
+            self.ui.toast(&format!(
+                "Heard {summary} — it has no script yet (\"run\" in commands.json)"
+            ));
+            return;
+        };
+        self.ui.toast(&format!("▶ {summary}"));
+        let machine = self.state.borrow().settings.machine();
+        let env = commands::environment(name, slots, text, &machine);
+        // The script finishes on a worker thread and `Msg` is not `Send`, so a
+        // failure comes back as text on its own channel.
+        let (ftx, frx) = async_channel::bounded::<String>(1);
+        let tx = self.tx.clone();
+        glib::spawn_future_local(async move {
+            if let Ok(message) = frx.recv().await {
+                let _ = tx.send(Msg::Toast(message)).await;
+            }
+        });
+        let label = name.to_string();
+        commands::run(script, env, move |result| match result {
+            Ok(()) => eprintln!("raneen: {label} ran"),
+            Err(err) => {
+                eprintln!("raneen: {label} failed: {err}");
+                let _ = ftx.send_blocking(format!("{label} failed: {err}"));
+            }
+        });
+    }
+
+    /// The Try button: one command turn, no wake word, nothing run.
+    fn try_command(self: &Rc<Self>) {
+        let (ready, enabled) = {
+            let s = self.state.borrow();
+            (s.ready, s.settings.commands_enabled)
+        };
+        if !ready || !enabled {
+            self.ui.toast("Commands are not running yet");
+            return;
+        }
+        // AD-23: the device opens for the try and closes on the core's
+        // closing state, unless something else keeps it open.
+        if !self.open_mic() {
+            return;
+        }
+        self.command(Command::Try);
+        self.ui.commands.set_listening();
+    }
+
+    fn download_word_if_missing(self: &Rc<Self>) {
+        let name = self.state.borrow().settings.command_word.clone();
+        if let Some(word) = commands::find_word(&name) {
+            if !word.is_installed() {
+                self.start_word_download(word.name);
+            }
+        }
+    }
+
+    fn start_word_download(self: &Rc<Self>, name: &str) {
+        let Some(word) = commands::find_word(name) else {
+            return;
+        };
+        let key = word.download_key();
+        if self.state.borrow().downloads.contains_key(&key) {
+            return;
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        {
+            let mut s = self.state.borrow_mut();
+            s.downloads.insert(key.clone(), cancel.clone());
+            s.download_state
+                .insert(key.clone(), DownloadState::Running(0.0));
+        }
+        let (ptx, prx) = async_channel::unbounded::<Progress>();
+        let tx = self.tx.clone();
+        glib::spawn_future_local(async move {
+            while let Ok(p) = prx.recv().await {
+                let _ = tx.send(Msg::Download(key.clone(), Rc::new(p))).await;
+            }
+        });
+        download::spawn(word.targets(), ptx, cancel);
+        self.refresh_commands();
+    }
+
+    fn on_word_download(self: &Rc<Self>, name: &str, progress: &Progress) {
+        let title = commands::find_word(name).map(|w| w.title).unwrap_or(name);
+        match progress {
+            Progress::Done => {
+                self.ui.toast(&format!("“{title}” is ready"));
+                let s = self.state.borrow();
+                let restart = s.settings.commands_enabled && s.settings.command_word == name;
+                drop(s);
+                if restart {
+                    self.schedule_restart();
+                }
+            }
+            Progress::Failed(message) => self
+                .ui
+                .toast(&format!("Could not download “{title}”: {message}")),
+            Progress::Cancelled | Progress::Bytes(..) => {}
+        }
+        self.refresh_commands();
+    }
+
+    fn refresh_commands(&self) {
+        let s = self.state.borrow();
+        let name = s.settings.command_word.clone();
+        let installed = commands::find_word(&name).is_some_and(|w| w.is_installed());
+        let downloading = commands::find_word(&name).and_then(|w| {
+            match s.download_state.get(&w.download_key()) {
+                Some(DownloadState::Running(f)) => Some(*f),
+                _ => None,
+            }
+        });
+        self.ui.commands.set_word(&name, installed, downloading);
+        self.ui
+            .commands
+            .set_available(s.ready, s.settings.commands_enabled);
     }
 
     fn on_state(self: &Rc<Self>, pattern: &str) {
@@ -1053,7 +1284,10 @@ impl Controller {
     }
 
     fn wants_continuous_with(&self, settings: &Settings) -> bool {
-        settings.trigger == Trigger::Vad
+        // The command word has to be heard to be said, so listening for it
+        // keeps the device open — the one thing besides "whenever I speak"
+        // that does (AD-23, AD-26).
+        settings.trigger == Trigger::Vad || command_args(settings).is_some_and(|c| c.word.is_some())
     }
 
     /// Open the device. Returns false — and says why — if it cannot be, so a
@@ -1278,7 +1512,7 @@ impl Controller {
                 let _ = tx.send(Msg::Download(name.clone(), Rc::new(p))).await;
             }
         });
-        download::spawn(model, ptx, cancel);
+        download::spawn(vec![download::Target::from(&model)], ptx, cancel);
         self.refresh_models();
         if self.state.borrow().helper.is_none() {
             self.set_setup(
@@ -1291,6 +1525,24 @@ impl Controller {
 
     fn on_download(self: &Rc<Self>, filename: &str, progress: &Progress) {
         let finished = !matches!(progress, Progress::Bytes(..));
+        if let Some(word) = filename.strip_prefix("wakeword:") {
+            {
+                let mut s = self.state.borrow_mut();
+                let state = match progress {
+                    Progress::Bytes(done, total) => {
+                        DownloadState::Running(*done as f64 / (*total).max(1) as f64)
+                    }
+                    Progress::Failed(message) => DownloadState::Failed(message.clone()),
+                    Progress::Done | Progress::Cancelled => DownloadState::None,
+                };
+                s.download_state.insert(filename.to_string(), state);
+                if finished {
+                    s.downloads.remove(filename);
+                }
+            }
+            self.on_word_download(word, progress);
+            return;
+        }
         {
             let mut s = self.state.borrow_mut();
             let state = match progress {
@@ -1444,5 +1696,43 @@ impl Controller {
         self.ui.set_partial("and the Linux app should look");
         self.ui.set_mic_open(true, "");
         self.ui.push_levels(&[2400, 3000, 2600, 2800]);
+
+        self.ui.commands.set_available(true, true);
+        self.ui.commands.set_word("hey_jarvis", true, None);
+        self.ui.commands.set_listing(&serde_json::json!({
+            "commands": [
+                {"name": "kvm_switch",
+                 "phrases": ["switch {devices} to {target}", "switch to {target}",
+                             "move {devices} to {target}"],
+                 "learned": ["give {target} {devices}"]},
+                {"name": "volume_set", "phrases": ["volume to {level}"], "learned": []},
+                {"name": "lock_screen", "phrases": ["lock screen"], "learned": []},
+            ],
+            "error": null,
+        }));
+        self.ui.commands.show_match(
+            "Switch the keyboard and mouse and right desktop to Linux.",
+            "kvm_switch",
+            &serde_json::json!({"devices": ["keyboard", "mouse", "right_monitor"], "target": "linux"}),
+            "phrase",
+            "switch {devices} to {target}",
+        );
     }
+}
+
+/// What the core needs to run commands, if they are on: the file (created
+/// from the starter if missing) and the command word, when it is installed.
+/// Without the word, commands still load — Try works — but nothing listens.
+fn command_args(settings: &Settings) -> Option<CommandArgs> {
+    if !settings.commands_enabled {
+        return None;
+    }
+    let file = commands::ensure_file().ok()?;
+    let word = commands::find_word(&settings.command_word)
+        .filter(|w| w.is_installed())
+        .map(|w| (w.classifier().display().to_string(), w.name.to_string()));
+    Some(CommandArgs {
+        file: file.display().to_string(),
+        word,
+    })
 }

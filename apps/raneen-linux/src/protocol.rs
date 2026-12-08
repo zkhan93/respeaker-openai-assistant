@@ -23,6 +23,26 @@ pub enum Event {
     Pong {
         armed: bool,
     },
+    /// A command turn matched (AD-26). `trial` is the Try screen's: shown,
+    /// never acted on.
+    Command {
+        name: String,
+        slots: Value,
+        text: String,
+        via: String,
+        shape: String,
+        trial: bool,
+    },
+    /// A command turn that matched nothing, with what was heard.
+    CommandUnmatched {
+        text: String,
+        reason: String,
+        detail: String,
+        shape: String,
+        trial: bool,
+    },
+    /// The core's registry: `{commands: [...], error, word, fallback}`.
+    Commands(Value),
     Bye,
     /// Any event this shell does not act on (`speaker_identified`,
     /// `hotword_detected`, `direction`, …).
@@ -67,26 +87,67 @@ impl Event {
             "pong" => Event::Pong {
                 armed: value.get("armed").and_then(Value::as_bool).unwrap_or(false),
             },
+            "command" => Event::Command {
+                name: text("name"),
+                slots: value.get("slots").cloned().unwrap_or(Value::Null),
+                text: text("text"),
+                via: text("via"),
+                shape: text("shape"),
+                trial: value.get("trial").and_then(Value::as_bool).unwrap_or(false),
+            },
+            "command_unmatched" => Event::CommandUnmatched {
+                text: text("text"),
+                reason: text("reason"),
+                detail: text("detail"),
+                shape: text("shape"),
+                trial: value.get("trial").and_then(Value::as_bool).unwrap_or(false),
+            },
+            "commands" => Event::Commands(value.clone()),
             "bye" => Event::Bye,
             other => Event::Other(other.to_string()),
         })
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
     Arm,
     Disarm,
     Quit,
+    /// One command turn now, no wake word: the Try button (AD-26).
+    Try,
+    /// Ask for the registry → `commands`.
+    ListCommands,
+    /// "That sentence means this command" → `commands`.
+    Teach {
+        command: String,
+        text: String,
+    },
+    /// Forget a learned phrase → `commands`.
+    Unlearn {
+        command: String,
+        phrase: String,
+    },
 }
 
 impl Command {
-    pub fn line(self) -> &'static str {
-        match self {
-            Command::Arm => "{\"cmd\":\"arm\"}\n",
-            Command::Disarm => "{\"cmd\":\"disarm\"}\n",
-            Command::Quit => "{\"cmd\":\"quit\"}\n",
-        }
+    /// One JSON line. Built with serde rather than by hand: `Teach` carries
+    /// whatever the user said, quotes and all.
+    pub fn line(&self) -> String {
+        let value = match self {
+            Command::Arm => serde_json::json!({"cmd": "arm"}),
+            Command::Disarm => serde_json::json!({"cmd": "disarm"}),
+            Command::Quit => serde_json::json!({"cmd": "quit"}),
+            Command::Try => serde_json::json!({"cmd": "try"}),
+            Command::ListCommands => serde_json::json!({"cmd": "commands"}),
+            Command::Teach { command, text } => {
+                serde_json::json!({"cmd": "teach", "command": command, "text": text})
+            }
+            Command::Unlearn { command, phrase } => {
+                serde_json::json!({"cmd": "unlearn", "command": command, "phrase": phrase})
+            }
+        };
+        format!("{value}\n")
     }
 }
 
@@ -120,6 +181,24 @@ mod tests {
     }
 
     #[test]
+    fn a_command_event_carries_its_slots_and_trial_flag() {
+        let event = Event::parse(
+            r#"{"event":"command","name":"kvm_switch","slots":{"target":"linux"},
+                "text":"switch to linux","via":"phrase","shape":"switch to {target}","trial":true}"#,
+        )
+        .unwrap();
+        let Event::Command {
+            name, slots, trial, ..
+        } = event
+        else {
+            panic!("not a command: {event:?}");
+        };
+        assert_eq!(name, "kvm_switch");
+        assert_eq!(slots["target"], "linux");
+        assert!(trial);
+    }
+
+    #[test]
     fn an_unknown_event_is_kept_not_fatal() {
         assert_eq!(
             Event::parse(r#"{"event":"direction","azimuth":90}"#),
@@ -137,7 +216,17 @@ mod tests {
 
     #[test]
     fn commands_are_one_json_line_each() {
-        for cmd in [Command::Arm, Command::Disarm, Command::Quit] {
+        for cmd in [
+            Command::Arm,
+            Command::Disarm,
+            Command::Quit,
+            Command::Try,
+            Command::ListCommands,
+            Command::Teach {
+                command: "media_next".into(),
+                text: "skip \"this\"\nsong".into(),
+            },
+        ] {
             let line = cmd.line();
             assert!(line.ends_with('\n') && line.matches('\n').count() == 1);
             let value: Value = serde_json::from_str(line.trim()).unwrap();

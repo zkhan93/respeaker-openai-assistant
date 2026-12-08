@@ -119,6 +119,28 @@ pub struct Settings {
     /// Close to the tray rather than quit. The tray is not on every desktop
     /// (plain GNOME needs an extension), so this is the user's call.
     pub run_in_background: bool,
+    /// Voice commands (AD-26): listen for the command word. Off by default —
+    /// it keeps the microphone open, which nothing else here does under
+    /// `hold`.
+    pub commands_enabled: bool,
+    /// The wake word that opens a command turn: a `commands::WAKE_WORDS` name.
+    pub command_word: String,
+    /// What scripts see as `$RANEEN_MACHINE`, so one commands file on every
+    /// computer can act differently on each. Empty means the hostname.
+    pub machine_name: String,
+    /// Optional fallback for sentences no phrase fits: an OpenAI-compatible
+    /// base URL and model. Empty means none.
+    pub command_llm_url: String,
+    pub command_llm_model: String,
+}
+
+/// What the core needs to run commands, resolved by the caller: whether the
+/// files exist is not a settings question.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CommandArgs {
+    pub file: String,
+    /// The classifier's path and its name, when the command word is installed.
+    pub word: Option<(String, String)>,
 }
 
 impl Default for Settings {
@@ -139,6 +161,11 @@ impl Default for Settings {
             remote_desktop_token: None,
             run_in_background: true,
             floating_indicator: true,
+            commands_enabled: false,
+            command_word: "hey_jarvis".to_string(),
+            machine_name: String::new(),
+            command_llm_url: String::new(),
+            command_llm_model: String::new(),
         }
     }
 }
@@ -191,7 +218,12 @@ impl Settings {
 
     /// The `serve` argv for these settings. `model_path` is resolved by the
     /// caller, because whether the file exists is not a settings question.
-    pub fn argv(&self, model_path: Option<&str>, audio_socket: &str) -> Vec<String> {
+    pub fn argv(
+        &self,
+        model_path: Option<&str>,
+        audio_socket: &str,
+        commands: Option<&CommandArgs>,
+    ) -> Vec<String> {
         let mut args = vec!["serve".to_string()];
         if let Some(path) = model_path.filter(|p| !p.is_empty()) {
             args.push(path.to_string());
@@ -208,7 +240,30 @@ impl Settings {
         args.extend(["--max-seconds".into(), trimmed(self.max_seconds)]);
         args.extend(["--min-confidence".into(), "0".into()]);
         args.extend(["--stt".into(), "local".into()]);
+        if let Some(commands) = commands.filter(|_| self.commands_enabled) {
+            args.extend(["--commands".into(), commands.file.clone()]);
+            if let Some((path, name)) = &commands.word {
+                args.extend(["--wake-word".into(), path.clone()]);
+                args.extend(["--command-word".into(), name.clone()]);
+            }
+            let url = self.command_llm_url.trim();
+            let model = self.command_llm_model.trim();
+            if !url.is_empty() && !model.is_empty() {
+                args.extend(["--command-llm".into(), url.to_string()]);
+                args.extend(["--command-llm-model".into(), model.to_string()]);
+            }
+        }
         args
+    }
+
+    /// `$RANEEN_MACHINE` for scripts: the setting, else the hostname.
+    pub fn machine(&self) -> String {
+        let name = self.machine_name.trim();
+        if name.is_empty() {
+            gtk::glib::host_name().to_string()
+        } else {
+            name.to_string()
+        }
     }
 }
 
@@ -229,7 +284,7 @@ mod tests {
     #[test]
     fn argv_matches_the_mac_shape_for_the_default_settings() {
         let settings = Settings::default();
-        let argv = settings.argv(Some("/m/ggml-base.en-q5_1.bin"), "/run/raneen.sock");
+        let argv = settings.argv(Some("/m/ggml-base.en-q5_1.bin"), "/run/raneen.sock", None);
         assert_eq!(
             argv,
             [
@@ -260,8 +315,57 @@ mod tests {
 
     #[test]
     fn a_missing_model_leaves_the_core_to_its_own_search() {
-        let argv = Settings::default().argv(None, "/s");
+        let argv = Settings::default().argv(None, "/s", None);
         assert_eq!(argv[1], "--audio-socket");
+    }
+
+    fn command_args() -> CommandArgs {
+        CommandArgs {
+            file: "/c/commands.json".into(),
+            word: Some(("/w/hey_jarvis_v0.1.onnx".into(), "hey_jarvis".into())),
+        }
+    }
+
+    /// Off means off: a commands file on disk adds nothing to the argv.
+    #[test]
+    fn commands_reach_the_argv_only_when_enabled() {
+        let off = Settings::default();
+        let argv = off.argv(None, "/s", Some(&command_args()));
+        assert!(!argv.contains(&"--commands".to_string()));
+
+        let on = Settings {
+            commands_enabled: true,
+            ..Default::default()
+        };
+        let argv = on.argv(None, "/s", Some(&command_args())).join(" ");
+        assert!(
+            argv.ends_with(
+                "--commands /c/commands.json --wake-word /w/hey_jarvis_v0.1.onnx \
+             --command-word hey_jarvis"
+            ),
+            "{argv}"
+        );
+    }
+
+    /// A fallback URL without a model is half a setting; the core would
+    /// refuse to start, so the shell leaves both out.
+    #[test]
+    fn the_fallback_needs_both_halves() {
+        let half = Settings {
+            commands_enabled: true,
+            command_llm_url: "http://localhost:11434/v1".into(),
+            ..Default::default()
+        };
+        assert!(!half
+            .argv(None, "/s", Some(&command_args()))
+            .contains(&"--command-llm".to_string()));
+        let whole = Settings {
+            command_llm_model: "qwen2.5:7b".into(),
+            ..half
+        };
+        assert!(whole
+            .argv(None, "/s", Some(&command_args()))
+            .contains(&"--command-llm".to_string()));
     }
 
     #[test]

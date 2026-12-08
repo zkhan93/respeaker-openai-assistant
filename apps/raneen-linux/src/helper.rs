@@ -292,8 +292,9 @@ impl Helper {
     }
 
     pub fn send(&mut self, command: Command) {
+        let line = command.line();
         if let Some(stdin) = self.stdin.as_mut() {
-            if stdin.write_all(command.line().as_bytes()).is_err() || stdin.flush().is_err() {
+            if stdin.write_all(line.as_bytes()).is_err() || stdin.flush().is_err() {
                 self.stdin = None;
             }
         }

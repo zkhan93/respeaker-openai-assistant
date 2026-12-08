@@ -1,9 +1,11 @@
-//! The window: a libadwaita sidebar app with four panes.
+//! The window: a libadwaita sidebar app with five panes.
 //!
 //! * **Home** — the orb, what state dictation is in, the shortcut, and the
 //!   transcripts of this session. The Linux stand-in for the Mac's listening
 //!   panel, which Wayland will not let us float over other windows (AD-24).
 //! * **Dictation** — shortcut, trigger, typing, sounds, timing.
+//! * **Commands** — voice commands (AD-26): the command word, Try, the list
+//!   (`commands_page.rs`).
 //! * **Microphone** — which input, and a meter while it is open.
 //! * **Models** — the pinned catalogue (AD-21), with download and selection.
 //!
@@ -77,6 +79,7 @@ pub struct Ui {
     model_rows: HashMap<&'static str, ModelRow>,
     language_row: adw::ComboRow,
     engine_label: gtk::Label,
+    pub commands: crate::commands_page::CommandsPage,
 }
 
 const LANGUAGES: &[(&str, &str)] = &[
@@ -458,6 +461,9 @@ impl Ui {
         app_group.add(&bg_row);
         dictation.add(&app_group);
 
+        // ---- Commands ---------------------------------------------------------
+        let commands = crate::commands_page::CommandsPage::new(settings, send.clone());
+
         // ---- Microphone -------------------------------------------------------
         let microphone = adw::PreferencesPage::new();
         let input_group = adw::PreferencesGroup::builder()
@@ -613,6 +619,11 @@ impl Ui {
                 home_scroll.upcast(),
             ),
             ("Dictation", "input-keyboard-symbolic", dictation.upcast()),
+            (
+                "Commands",
+                "utilities-terminal-symbolic",
+                commands.page.clone().upcast(),
+            ),
             ("Microphone", "audio-card-symbolic", microphone.upcast()),
             ("Models", "folder-download-symbolic", models.upcast()),
         ];
@@ -754,6 +765,7 @@ impl Ui {
             model_rows,
             language_row,
             engine_label,
+            commands,
         }
     }
 

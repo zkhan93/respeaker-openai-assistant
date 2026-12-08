@@ -3,7 +3,7 @@
 //! ```text
 //! raneen                      open the window (or present the running one)
 //! raneen --hidden             start in the background (autostart)
-//! raneen --page models        open on a pane: home, dictation, microphone, models
+//! raneen --page models        open on a pane: home, dictation, commands, microphone, models
 //! raneen --demo --no-core --no-portals
 //!                             sample content and no side effects — for looking
 //!                             at the window (README, "Looking at it")
@@ -12,6 +12,8 @@
 mod app;
 mod audio;
 mod catalog;
+mod commands;
+mod commands_page;
 mod config;
 mod download;
 mod helper;
