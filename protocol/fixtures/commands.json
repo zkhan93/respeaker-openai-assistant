@@ -1,0 +1,10 @@
+{
+  "commands": [
+    {
+      "name": "weather",
+      "phrases": ["what is the weather in {city} today"],
+      "slots": {"city": {"values": {"london": [], "paris": []}}}
+    },
+    {"name": "lock_screen", "phrases": ["lock my screen"]}
+  ]
+}

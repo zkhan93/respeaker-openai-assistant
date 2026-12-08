@@ -1,0 +1,45 @@
+{
+  "commands": [
+    {
+      "name": "kvm_switch",
+      "description": "Move the keyboard, mouse and/or monitors to another computer",
+      "phrases": [
+        "switch {devices} to {target}",
+        "switch to {target}",
+        "move {devices} to {target}",
+        "{devices} to {target}"
+      ],
+      "slots": {
+        "devices": {
+          "many": true,
+          "default": ["keyboard", "mouse", "left_monitor", "right_monitor"],
+          "values": {
+            "keyboard": ["key board"],
+            "mouse": [],
+            "left_monitor": ["left screen", "left display", "left desktop"],
+            "right_monitor": ["right screen", "right display", "right desktop"]
+          },
+          "groups": {
+            "everything": ["keyboard", "mouse", "left_monitor", "right_monitor"],
+            "both monitors": ["left_monitor", "right_monitor"],
+            "both screens": ["left_monitor", "right_monitor"]
+          }
+        },
+        "target": {
+          "values": {
+            "linux": ["tower", "linux box"],
+            "mac": ["macbook", "laptop"]
+          }
+        }
+      },
+      "run": "~/.config/raneen/scripts/kvm-switch.sh"
+    },
+    {"name": "volume_up", "phrases": ["turn it up", "louder"], "run": "wpctl set-volume @DEFAULT_SINK@ 10%+"},
+    {"name": "volume_down", "phrases": ["turn it down", "quieter"], "run": "wpctl set-volume @DEFAULT_SINK@ 10%-"},
+    {"name": "volume_set", "phrases": ["volume to {level}", "set the volume to {level}"],
+     "slots": {"level": {"type": "number"}},
+     "run": "wpctl set-volume @DEFAULT_SINK@ \"$RANEEN_LEVEL%\""},
+    {"name": "lock_screen", "phrases": ["lock my screen", "lock the computer"],
+     "run": "loginctl lock-session"}
+  ]
+}

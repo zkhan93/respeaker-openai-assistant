@@ -40,6 +40,10 @@ the shell is expected to capture — it is where a crash will explain itself.
 | `{"cmd":"learn","name":"Zeeshan"}` | the next few seconds of speech are this person; no `name` cancels |
 | `{"cmd":"enroll","speaker":"speaker_0","name":"Zeeshan"}` | rename a voice already in the registry |
 | `{"cmd":"forget","speaker":"speaker_0"}` | forget a voice; the id is never reused |
+| `{"cmd":"try"}` | open one command turn now, no wake word; its answer is a trial → `command` \| `command_unmatched` |
+| `{"cmd":"commands"}` | list the commands → `commands` |
+| `{"cmd":"teach","command":"media_next","text":"skip this song"}` | that sentence means this command; its shape is learned → `commands` |
+| `{"cmd":"unlearn","command":"media_next","phrase":"skip this song"}` | forget a learned shape → `commands` |
 | `{"cmd":"quit"}` | orderly shutdown |
 
 An unknown command must be answered with an `error` event, never ignored — a
@@ -61,6 +65,9 @@ lifecycle guarantee a pipe buys and a socket does not.
 | `speaker_identified` | `speaker`, `name` (nullable), `score`, `settled`, `started_at`, `ended_at` |
 | `speakers` | `speakers[]` of `{id, name, samples, clip}` |
 | `direction` | `azimuth`, `confidence`, `trigger` = `"hotword"` \| `"voice"`, `settled`, `started_at`, `ended_at` |
+| `command` | `name`, `slots{}`, `text`, `via` = `phrase` \| `learned` \| `fuzzy` \| `llm`, `shape`, `trial` |
+| `command_unmatched` | `text`, `reason` = `no_speech` \| `no_match` \| `ambiguous` \| `missing_slot` \| `invalid_slot`, `detail`, `shape`, `trial` |
+| `commands` | `commands[]` of `{name, description, phrases[], learned[], slots{}}`, `error` (nullable), `word`, `fallback` |
 | `pong` | `armed` |
 | `bye` | — sent last |
 
@@ -173,6 +180,83 @@ voiceprints are not being persisted, and `forget` deletes the file along with
 the profile. Deliberately absent from the ZeroMQ form of this event — a consumer
 on another machine cannot open the path and would learn only where the user's
 home directory is.
+
+### Voice commands — optional (`AD-26`)
+
+With `--commands FILE`, a **command turn** is a turn whose text goes to a
+matcher instead of into a document. It is opened by the command word
+(`--command-word`, one of the loaded `--wake-word`s) under **any** trigger —
+under `hold` the key still dictates and the word issues commands — or by the
+host's `try`. It closes on its own silence counter, never on the key.
+
+A command turn emits **either `command` or `command_unmatched`, and never
+`transcript`.** A host types transcripts; a command turn that produced one would
+put "switch to linux" into whatever document had focus. Its states are
+`listen` → `think` → the answer → the idle state (`disarmed` under `hold`, `off`
+otherwise), in that order, like a dictation turn.
+
+**`trial: true` means a host must not act.** It marks the answer to `try`: the
+Try screen showing what a sentence matched. Running the script there would make
+testing a command the same as issuing it.
+
+`via` says how it was recognised: `phrase` and `learned` are an exact shape,
+`fuzzy` a known shape plus one harmless word (never a negation), `llm` the
+optional fallback (`--command-llm`), whose answer is learned so the same shape
+is free next time. `shape` is the sentence as the matcher saw it —
+`switch {devices} to {target}` — which is what `teach` and `unlearn` deal in.
+
+`command_unmatched` is published rather than dropped so a host can show what
+was heard and close its indicator. `ambiguous` means two commands fit and none
+was chosen; `missing_slot` means the command was clear but a value it needs was
+not *heard* — values come only from the file's words, and are never guessed.
+
+#### The commands file
+
+```json
+{
+  "commands": [
+    {
+      "name": "kvm_switch",
+      "description": "optional; helps the LLM fallback",
+      "phrases": ["switch {devices} to {target}", "switch to {target}"],
+      "slots": {
+        "devices": {
+          "many": true,
+          "default": ["keyboard", "mouse", "left_monitor", "right_monitor"],
+          "values": {"keyboard": ["key board"], "mouse": [],
+                     "right_monitor": ["right screen", "right desktop"]},
+          "groups": {"everything": ["keyboard", "mouse", "left_monitor", "right_monitor"]}
+        },
+        "target": {"values": {"linux": ["tower"], "mac": ["laptop", "macbook"]}}
+      },
+      "run": "~/.config/raneen/scripts/kvm-switch.sh"
+    },
+    {"name": "volume_set", "phrases": ["volume to {level}"],
+     "slots": {"level": {"type": "number"}}}
+  ]
+}
+```
+
+* A value's own name is always one of its words (`right_monitor` → "right
+  monitor"); the list adds others, including mishearings the Try screen
+  surfaces ("lennox").
+* A slot with no `default` is required: a phrase that never says it is a load
+  error, and a sentence that never says it matches nothing.
+* A phrase may name values literally — "move the right screen to the mac" — and
+  still covers every combination: its shape is `move {devices} to {target}`.
+* **Load-time errors, all reported at once:** two commands with one shape, one
+  word naming two values, a required slot a phrase never says, a placeholder for
+  a slot the command lacks. A file that fails to load disables commands and
+  says why (`error` event, and `commands.error`); dictation is unaffected.
+* `run` is ignored by the core. It is the **shell's** field — what to execute
+  on `command` — kept in the same file so one file describes a command.
+* Learned shapes live beside it, `commands.learned.json`, written by the core.
+  A learned shape the file now contradicts is dropped with a warning: the file a
+  person wrote wins over what the machine learned.
+
+`raneen-core commands check FILE` validates a file and prints every shape;
+`raneen-core commands match FILE "sentence"` runs sentences through it with no
+audio.
 
 ### Audio
 

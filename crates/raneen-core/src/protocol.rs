@@ -163,6 +163,52 @@ impl EventWriter {
         self.send(serde_json::json!({"event": "speakers", "speakers": listed}));
     }
 
+    /// A recognised command (AD-26). See `Event::Command`.
+    pub fn command(
+        &self,
+        name: &str,
+        slots: &Value,
+        text: &str,
+        via: &str,
+        shape: &str,
+        trial: bool,
+    ) {
+        self.send(json!({
+            "event": "command",
+            "name": name,
+            "slots": slots,
+            "text": text,
+            "via": via,
+            "shape": shape,
+            "trial": trial,
+        }));
+    }
+
+    pub fn command_unmatched(
+        &self,
+        text: &str,
+        reason: &str,
+        detail: &str,
+        shape: &str,
+        trial: bool,
+    ) {
+        self.send(json!({
+            "event": "command_unmatched",
+            "text": text,
+            "reason": reason,
+            "detail": detail,
+            "shape": shape,
+            "trial": trial,
+        }));
+    }
+
+    /// The registry, in reply to `commands`, `teach` and `unlearn`.
+    pub fn commands(&self, listing: Value) {
+        let mut event = listing;
+        event["event"] = json!("commands");
+        self.send(event);
+    }
+
     pub fn error(&self, message: &str) {
         self.send(json!({"event": "error", "message": message}));
     }

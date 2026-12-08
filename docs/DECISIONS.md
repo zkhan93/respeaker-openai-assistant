@@ -1911,6 +1911,85 @@ platform layer owns.
 reversed); reusing the gated `b"audio"` topic (no silence, so turns never end);
 a thin client per desktop with the Pi transcribing (above).
 
+### AD-26 — Voice commands: shapes first, an LLM only as a learned fallback
+
+**Date:** 2026-12-08. **Status:** v1 built — core and Linux shell; macOS next.
+
+**The idea.** basar's gestures for the voice: register commands, say one, and
+something downstream reacts — a KVM switch above all ("switch the keyboard and mouse
+and right desktop to linux"). Raneen says *which* command and its slots; what it
+means is the listener's (basar's AD-2, unchanged).
+
+**Decision.**
+
+* **A command turn is a turn, transcribed once.** Opened by a designated wake word
+  (`--command-word`) under any trigger, or by the host's `try`; closed on its own
+  silence counter. Its single transcript goes to the matcher *instead of* becoming a
+  `transcript`. The user's rule, adopted as stated: no audio is ever decoded twice,
+  and no second listening pipeline.
+* **This does not break "reported in every mode, obeyed in one".** That rule forbids
+  a wake word silently changing the trigger and taking push-to-talk away. Here a
+  wake word named explicitly as the command word opens a *command* turn, which never
+  types, while the key keeps dictating. A held key wins: the command word does not
+  interrupt someone dictating on purpose.
+* **Matching is by shape.** Slot values are a closed list with known words, so they
+  are found by lookup and replaced by placeholders before anything is compared:
+  "move the left display to linux" → `move {devices} to {target}`. One phrase then
+  covers every combination of values. Exact shape, then the shape plus one inserted
+  word that is not a negation, then — optionally — an LLM.
+* **Values are never guessed.** They come only from the file's words, whatever tier
+  matched. The LLM's schema is one field, an enum of command names plus `none`; it
+  picks the command and nothing else.
+* **Every LLM answer that binds is learned**, as a shape, into
+  `commands.learned.json` beside the file. A sentence costs one call ever; the
+  system gets cheaper with use, which is the only reason a slow model is acceptable.
+  The Try screen warms the same store deliberately (`teach`).
+* **Ambiguity is a load error, not a runtime coin flip.** Two commands with one
+  shape, or one word naming two values, refuse to load; a sentence that fuzzily fits
+  two commands matches neither. A broken file disables commands and says so; it does
+  not take dictation down with it.
+* **Every machine hears, each one's script decides.** The event is explicit about
+  its target, so the same `kvm_switch target=linux` reaches every desktop and each
+  shell's script knows which machine it is on (`RANEEN_MACHINE`). That works the same
+  whether each machine uses its own microphone or the desk mic (AD-25).
+
+**Measured first** (2026-12-08, 37 commands and 13 ordinary sentences that reuse
+their words, temperature 0, schema-constrained):
+
+| Approach | Commands right | Ordinary sentences acted on |
+| --- | --- | --- |
+| functiongemma 270M | 13/37 | 12/13 |
+| qwen3.5 0.8B | 15/37 | 9/13 |
+| qwen2.5-coder 1.5B (0.8 s on CPU) | 33/37 | 8/13 |
+| qwen3 4B (GPU, 1.1 s) | 34/37 | 1/13 |
+| qwen2.5 7B (GPU, 0.8 s) | 36/37 | 1/13 |
+| **shapes, 16 taught phrases, no model** | **26/37, 0 wrong** | **0/13** |
+
+Small models read commands but cannot tell "lock my screen" from "the music at the
+party was too loud"; models that can need a GPU. Both 4B and 7B turned "switch the
+keyboard to windows" into a machine that exists. Shapes are microseconds and were
+never wrong; what they miss, the fallback learns once.
+
+**Also measured and rejected: sentence embeddings** as a tier between fuzzy and LLM
+(potion-8M, MiniLM-L6, bge-small, arctic-xs; 23–34 MB, 1–23 ms on one CPU thread).
+At a threshold with zero false actions they rescued 4 of the 11 misses — and only the
+easy ones carrying slot words. "should I switch to a mac" scores 0.88–0.97 against
+`switch to {target}`: embeddings measure topic, not request. Kept as a possible
+*suggestion* source on the Try screen, where a person confirms.
+
+**The prompt's examples are load-bearing.** With only an instruction ("a question is
+none"), qwen2.5 7B answered "should I switch to a mac" with `kvm_switch` — and it was
+learned. Showing the contrast with generic examples fixed it (6/6 ordinary sentences
+refused, 5/6 commands). Thinking models (qwen3) through an OpenAI-compatible endpoint
+exceed the 10 s default timeout; the fallback then fails safe and shapes carry on.
+
+**Rejected:** an LLM as the primary matcher (above); embeddings (above); recording
+audio examples per command, as gestures do (the user's call: transcribe-and-match on
+the Try screen covers it, and text shapes generalise where recordings do not); LLM
+post-correction of dictation as a route to command accuracy (punctuation is
+normalised away before matching, so it buys nothing here); transcribing command
+audio separately from dictation (two decodes of one utterance).
+
 ---
 
 ## 8. Relationship to the 2026-07-06 architecture review

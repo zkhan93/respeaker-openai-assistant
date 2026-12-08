@@ -271,6 +271,33 @@ fn to_wire(event: &Event) -> Value {
             "started_at": started_at,
             "ended_at": ended_at,
         }),
+        // Commands go on the bus too: a script on another machine, or the
+        // house broker basar already publishes to, can react without a
+        // Raneen shell of its own (AD-26).
+        Event::Command {
+            name,
+            slots,
+            text,
+            via,
+            shape,
+            trial,
+        } => json!({
+            "type": "command", "ts": ts,
+            "name": name, "slots": slots, "text": text, "via": via,
+            "shape": shape, "trial": trial,
+            "source": name,
+        }),
+        Event::CommandUnmatched {
+            text,
+            reason,
+            detail,
+            shape,
+            trial,
+        } => json!({
+            "type": "command_unmatched", "ts": ts,
+            "text": text, "reason": reason, "detail": detail,
+            "shape": shape, "trial": trial,
+        }),
     }
 }
 

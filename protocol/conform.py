@@ -88,6 +88,15 @@ def main() -> int:
                         help="at least one judged direction event must have this trigger")
     parser.add_argument("--require-spatial", action="store_true",
                         help="fail, rather than skip, when ready has no 'spatial' field")
+    parser.add_argument("--send-try", action="store_true",
+                        help="send {\"cmd\":\"try\"} before the audio: one command turn, "
+                             "no wake word (AD-26)")
+    parser.add_argument("--expect-command", default=None,
+                        help="fail unless exactly one command event arrives, with this name")
+    parser.add_argument("--expect-slot", action="append", default=[],
+                        help="NAME=VALUE the command event's slots must carry (repeatable)")
+    parser.add_argument("--expect-trial", choices=["true", "false"], default=None,
+                        help="the command event's trial flag")
     args = parser.parse_args()
     if args.wav is None and args.spatial_wav is None:
         parser.error("--wav or --spatial-wav is required")
@@ -201,6 +210,8 @@ def main() -> int:
 
     if not args.no_arm:
         send({"cmd": "arm"})
+    if args.send_try:
+        send({"cmd": "try"})
 
     spatial, channels = b"", 0
     if args.spatial_wav:
@@ -295,6 +306,15 @@ def main() -> int:
     for event in events:
         if event.get("event") == "error":
             print(f"  error      : {event.get('message')!r}")
+    commands = [e for e in events if e.get("event") == "command"]
+    for event in events:
+        if event.get("event") == "command":
+            print(f"  command    : {event.get('name')} {event.get('slots')} "
+                  f"via {event.get('via')}, trial={event.get('trial')}, "
+                  f"heard {event.get('text')!r}")
+        elif event.get("event") == "command_unmatched":
+            print(f"  unmatched  : {event.get('reason')} — {event.get('detail')} "
+                  f"(heard {event.get('text')!r}, shape {event.get('shape')!r})")
 
     failures = []
     if "ready" not in kinds:
@@ -328,6 +348,25 @@ def main() -> int:
 
     if args.spatial_wav:
         failures += check_direction(args, events, ready)
+
+    if args.expect_command is not None:
+        # Exactly one: a command turn yields one answer, and a second one
+        # means the same words were acted on twice.
+        if len(commands) != 1:
+            failures.append(f"expected 1 command event, got {len(commands)}")
+        else:
+            command = commands[0]
+            if command.get("name") != args.expect_command:
+                failures.append(
+                    f"expected command {args.expect_command!r}, got {command.get('name')!r}")
+            for pair in args.expect_slot:
+                name, _, value = pair.partition("=")
+                got = command.get("slots", {}).get(name)
+                if str(got) != value:
+                    failures.append(f"expected slot {name}={value}, got {got!r}")
+            if args.expect_trial is not None and \
+                    command.get("trial") is not (args.expect_trial == "true"):
+                failures.append(f"expected trial={args.expect_trial}, got {command.get('trial')}")
 
     for reason in failures:
         print(f"  ✗ {reason}")

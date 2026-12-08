@@ -21,6 +21,7 @@ mod audio;
 mod bench;
 mod broadcast;
 mod bus;
+mod commands;
 mod hotword;
 mod mem;
 mod pipeline;
@@ -54,6 +55,11 @@ USAGE:
                       [--spatial-socket <path> --mic-geometry <array.json>]
                       [--silence-frames N] [--pre-roll-frames N] [--max-seconds N]
                       [--min-confidence N] [--language L] [--threads N]
+                      [--commands FILE [--command-word NAME] [--command-llm URL
+                       --command-llm-model NAME]]
+    raneen-core commands check <commands.json>
+    raneen-core commands match <commands.json> [TEXT ...] [--learned FILE]
+                      [--word NAME] [--command-llm URL --command-llm-model NAME]
 
 SPEECH TO TEXT (--stt local|remote|realtime, default local):
     local     whisper.cpp in this process. Needs a model file.
@@ -101,6 +107,34 @@ ALWAYS-ON RECORDING (--zmq-pub tcp://*:5555 or RANEEN_ZMQ_PUB, off by default):
     This runs alongside dictation rather than instead of it: the recorder
     is a consumer with its own cursor and its own VAD, so the hotkey keeps
     working while the room is being recorded.
+
+VOICE COMMANDS (--commands FILE, off by default) — AD-26:
+    A command turn's text goes to a matcher instead of being typed, and
+    comes out as a `command` event with a name and slots. Commands,
+    their phrases and their slot words live in FILE (JSON); see
+    protocol/README.md for the format.
+
+    --command-word NAME   the wake word that opens a command turn, e.g.
+                          hey_jarvis. Must also be loaded with --wake-word.
+                          Works under every trigger, hold included: the
+                          key still dictates, the word issues commands.
+    --commands-learned F  where taught and LLM-answered phrases are kept.
+                          Default: beside FILE, commands.learned.json.
+    --command-llm URL     optional fallback for a sentence no phrase fits:
+                          an OpenAI-compatible base URL, everything before
+                          /chat/completions (e.g. http://localhost:11434/v1).
+                          It only picks WHICH command; slot values must
+                          still have been heard. Its answers are learned,
+                          so each new sentence costs one call, ever.
+    --command-llm-model   the model to ask. Required with --command-llm.
+    --command-llm-key     falls back to RANEEN_COMMAND_LLM_KEY.
+    --command-llm-timeout seconds, default 10.
+
+    The host's `try` command opens a command turn with no wake word, for
+    testing; its result is marked trial and must never be acted on.
+
+    `commands check` validates a file; `commands match` runs sentences
+    through it (arguments, or one per line on stdin) without any audio.
 
 TRIGGER MODES (AD-12) — one pipeline, different boundary owners:
     hold      key down opens, key up closes. The VAD is ignored, so a
@@ -316,6 +350,7 @@ fn main() -> ExitCode {
         Some("serve") => run_serve(&args[1..]),
         Some("voiceprint") => run_voiceprint(&args[1..]),
         Some("direction") => run_direction(&args[1..]),
+        Some("commands") => run_commands(&args[1..]),
         Some("--help") | Some("-h") | None => {
             print!("{USAGE}");
             return ExitCode::SUCCESS;
@@ -764,6 +799,7 @@ fn run_serve(args: &[String]) -> Result<(), String> {
     let endpoint = flag(args, "--zmq-pub").or_else(|| std::env::var("RANEEN_ZMQ_PUB").ok());
 
     let spatial = spatial_input(args)?;
+    let commands = command_service(args)?.map(std::sync::Arc::new);
 
     serve::run(
         &stt_spec(args, &policy.language)?,
@@ -771,7 +807,129 @@ fn run_serve(args: &[String]) -> Result<(), String> {
         policy,
         endpoint.as_deref(),
         spatial,
+        commands,
     )
+}
+
+/// `--commands` and its companions, or `None` when commands are off.
+///
+/// The file itself is read by the service, which never fails: a broken
+/// commands file must not take dictation down with it. Flags that cannot
+/// work, though — a fallback with no model — are refused here, at startup,
+/// where a host shows them.
+fn command_service(args: &[String]) -> Result<Option<commands::service::CommandService>, String> {
+    let Some(file) = flag(args, "--commands").map(PathBuf::from) else {
+        for orphan in ["--command-word", "--command-llm", "--commands-learned"] {
+            if flag(args, orphan).is_some() {
+                return Err(format!("{orphan} needs --commands <file>"));
+            }
+        }
+        return Ok(None);
+    };
+    let learned = flag(args, "--commands-learned")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| commands::service::default_learned_path(&file));
+    Ok(Some(commands::service::CommandService::load(
+        &file,
+        Some(learned),
+        command_llm(args)?,
+        flag(args, "--command-word"),
+    )))
+}
+
+fn command_llm(args: &[String]) -> Result<Option<commands::llm::LlmConfig>, String> {
+    let Some(base_url) = flag(args, "--command-llm") else {
+        return Ok(None);
+    };
+    let model = flag(args, "--command-llm-model")
+        .ok_or("--command-llm needs --command-llm-model <name>")?;
+    let timeout = flag(args, "--command-llm-timeout")
+        .map(|v| {
+            v.parse::<f32>()
+                .map_err(|_| "--command-llm-timeout wants seconds".to_string())
+        })
+        .transpose()?
+        .unwrap_or(10.0);
+    Ok(Some(commands::llm::LlmConfig {
+        base_url,
+        model,
+        api_key: flag(args, "--command-llm-key")
+            .or_else(|| std::env::var("RANEEN_COMMAND_LLM_KEY").ok()),
+        timeout: Duration::from_secs_f32(timeout),
+    }))
+}
+
+/// `commands check` and `commands match`: the matcher with no audio, so a
+/// commands file can be written and tested at a prompt.
+fn run_commands(args: &[String]) -> Result<(), String> {
+    let action = args.first().map(String::as_str);
+    let rest = args.get(1..).unwrap_or_default();
+    let file = positional(rest, 0).ok_or("commands check|match <commands.json>")?;
+    match action {
+        Some("check") => {
+            let source =
+                std::fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display()))?;
+            let registry = commands::Registry::parse(&source).map_err(|errors| {
+                format!(
+                    "{} has {} problem(s):\n  {}",
+                    file.display(),
+                    errors.len(),
+                    errors.join("\n  ")
+                )
+            })?;
+            let listing = registry.listing();
+            for command in listing.as_array().into_iter().flatten() {
+                println!("{}", command["name"].as_str().unwrap_or("?"));
+                for phrase in command["phrases"].as_array().into_iter().flatten() {
+                    println!("    {}", phrase.as_str().unwrap_or(""));
+                }
+            }
+            println!("ok: {} commands", registry.commands().len());
+            Ok(())
+        }
+        Some("match") => {
+            // Learned phrases are read only when named, and only then
+            // written: a test run should not teach the real file.
+            let service = commands::service::CommandService::load(
+                &file,
+                flag(rest, "--learned").map(PathBuf::from),
+                command_llm(rest)?,
+                flag(rest, "--word"),
+            );
+            if let Some(error) = service.load_error() {
+                return Err(format!("{} did not load:\n{error}", file.display()));
+            }
+            let mut texts: Vec<String> = Vec::new();
+            let mut index = 1;
+            while let Some(text) = positional(rest, index) {
+                texts.push(text.to_string_lossy().into_owned());
+                index += 1;
+            }
+            if texts.is_empty() {
+                use std::io::BufRead;
+                texts = std::io::stdin()
+                    .lock()
+                    .lines()
+                    .map_while(Result::ok)
+                    .collect();
+            }
+            for text in texts.iter().filter(|t| !t.trim().is_empty()) {
+                let line = match service.resolve(text) {
+                    commands::Outcome::Matched(m) => serde_json::json!({
+                        "text": text, "command": m.command, "slots": m.slots_json(),
+                        "via": m.via.as_str(), "shape": m.shape,
+                    }),
+                    commands::Outcome::Unmatched { shape, reason } => serde_json::json!({
+                        "text": text, "command": null, "reason": reason.code(),
+                        "detail": reason.describe(), "shape": shape,
+                    }),
+                };
+                println!("{line}");
+            }
+            Ok(())
+        }
+        _ => Err("commands check|match <commands.json> …".into()),
+    }
 }
 
 /// `--spatial-socket` and `--mic-geometry`: both or neither.

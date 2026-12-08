@@ -119,6 +119,17 @@ if [ -n "$HELPER_VAD" ]; then
     --wav "$FIXTURES/noise-then-speech.wav" --settle 10 --no-arm "${MODEL_ARG[@]}" \
     --helper "$HELPER_VAD" --expect-transcripts 1 --expect-text "brown fox"
 
+  # The Try screen's path: `try` opens one command turn with no wake word,
+  # and its answer is marked as a trial, which a host must never act on.
+  # Without a command word "alexa" is not filler here, so this also pins the
+  # one-extra-word tolerance: the shape is the phrase plus "alexa".
+  run "commands · try opens one command turn, marked as a trial" \
+    --wav "$FIXTURES/wake-word.wav" --settle 8 --no-arm --send-try "${MODEL_ARG[@]}" \
+    --helper "$BIN serve {model} --audio-socket {socket} --trigger hold \
+              --commands $FIXTURES/commands.json" \
+    --expect-transcripts 0 --expect-command weather --expect-slot city=london \
+    --expect-trial true
+
   # --- wake word --------------------------------------------------------
   #
   # The fourth trigger. Two things are pinned here that unit tests
@@ -151,6 +162,22 @@ if [ -n "$HELPER_VAD" ]; then
       --helper "$BIN serve {model} --audio-socket {socket} --trigger hold \
                 --wake-word $WAKE_DIR/alexa_v0.1.onnx" \
       --expect-transcripts 0
+
+    # --- voice commands (AD-26) ---
+    #
+    # The command word opens a turn under `hold`, without the key, and the
+    # turn's text comes back as a `command` — and NOT as a transcript, which
+    # a dictation host would type into whatever has focus. The wake word's
+    # own name is filler in its turn, so "alexa, what is the weather in
+    # London today" is the phrase word for word, and London is a slot value found
+    # by lookup, never guessed.
+    run "commands · the command word opens a turn, matched and not typed" \
+      --wav "$FIXTURES/wake-word.wav" --settle 8 --no-arm "${MODEL_ARG[@]}" \
+      --helper "$BIN serve {model} --audio-socket {socket} --trigger hold \
+                --wake-word $WAKE_DIR/alexa_v0.1.onnx --command-word alexa \
+                --commands $FIXTURES/commands.json" \
+      --expect-transcripts 0 --expect-command weather --expect-slot city=london \
+      --expect-trial false
   else
     # Loud, not silent — a skipped case that prints nothing reads as a
     # passing one on the summary line.

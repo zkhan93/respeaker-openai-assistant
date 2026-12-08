@@ -134,6 +134,35 @@ pub enum Event {
         started_at: f64,
         ended_at: f64,
     },
+    /// A command turn resolved to a command (AD-26).
+    ///
+    /// **Not a transcript, and never published alongside one.** A command
+    /// turn's text is for the matcher; a host that typed it as well would
+    /// put "switch to linux" into whatever document had focus.
+    Command {
+        name: String,
+        /// An object: slot name → a string, a list, or a number.
+        slots: serde_json::Value,
+        text: String,
+        /// `phrase`, `learned`, `fuzzy` or `llm` — how it was recognised.
+        via: &'static str,
+        /// The sentence as the matcher saw it, `switch {devices} to {target}`.
+        shape: String,
+        /// Opened by the host's `try`, to test a command rather than run
+        /// it. A host must not act on a trial.
+        trial: bool,
+    },
+    /// A command turn that matched nothing. Published, not dropped, so the
+    /// Try screen can show what was heard and the indicator can close.
+    CommandUnmatched {
+        text: String,
+        /// `no_speech`, `no_match`, `ambiguous`, `missing_slot`, `invalid_slot`.
+        reason: &'static str,
+        /// The reason in words, for a person.
+        detail: String,
+        shape: String,
+        trial: bool,
+    },
 }
 
 /// One known speaker, as the host sees them.

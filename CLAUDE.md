@@ -77,7 +77,7 @@ cargo clippy --release --manifest-path crates/raneen-core/Cargo.toml -- -D warni
 cargo build --release --manifest-path crates/raneen-core/Cargo.toml
 
 # Conformance — spawns a real helper, streams real audio, asserts on transcripts
-./protocol/run-suite.sh rust        # 15 cases; `python` runs the same against the reference
+./protocol/run-suite.sh rust        # 19 cases; `python` runs the same against the reference
 ./tools/fetch-wakeword-models.sh    # wake-word models, needed by the wakeword case
 ./tools/fetch-speaker-models.sh     # CAM++, needed by the speaker case
 
@@ -115,6 +115,7 @@ compile from source. Later builds are seconds.
 | `src/speaker/` | CAM++ on `tract` — Kaldi fbank, voiceprints, the profile registry, the continuous consumer |
 | `src/stt/` | the frame-level `Stt` trait plus `whisper_cpp`, `remote`, `realtime`, `buffered`, `fallback` |
 | `src/broadcast/` | ZeroMQ publisher and the always-on recorder |
+| `src/commands/` | voice commands (`AD-26`): the registry, shape matching, learned phrases, the optional LLM fallback |
 | `src/serve.rs` | the protocol loop — the composition root |
 | `src/audio.rs`, `src/protocol.rs`, `src/mem.rs` | socket ingest, event encoding, RSS (the only platform `#[cfg]` in the crate) |
 
@@ -168,6 +169,11 @@ Three properties to keep in mind before changing anything here:
 - **The two wire formats key differently.** stdout uses `event`, ZeroMQ uses
   `type` — the latter because the Pi's consumers already read it. Copying the
   wrong one produces a line the host cannot classify at all.
+- **A command turn is transcribed once and never typed** (`AD-26`). Its one
+  transcript goes to the matcher *instead of* a `transcript` event; a command
+  turn that also emitted one would type "switch to linux" into the focused
+  document. Slot values come only from the commands file's words — no tier,
+  the LLM included, may guess one.
 - **Every `AudioBus` cursor is created before the ingest thread starts.** A reader
   only sees frames written after it exists, so creating one late silently eats the
   first frames — which cost the beginning of the wake word once (`AD-19`).
@@ -175,10 +181,10 @@ Three properties to keep in mind before changing anything here:
 ### Protocol summary
 
 Commands in: `arm`, `disarm`, `toggle`, `ping`, `speakers`, `enroll`, `forget`,
-`quit`. EOF on stdin means the
+`try`, `commands`, `teach`, `unlearn`, `quit`. EOF on stdin means the
 shell died and the helper must exit. Events out: `ready`, `state`, `partial`,
 `transcript`, `level`, `error`, `pong`, `speaker_identified`, `speakers`,
-`bye`. A turn is
+`command`, `command_unmatched`, `commands`, `bye`. A turn is
 `armed`/`listen` → `think` → `transcript` → `disarmed`/`off`; publishing the
 closing state early flashes the indicator backwards, publishing none leaves it
 stuck lit. Both have happened.

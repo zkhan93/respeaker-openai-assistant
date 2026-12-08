@@ -56,6 +56,8 @@ use crate::broadcast::publisher::{ZmqEvents, ZmqPublisher};
 use crate::broadcast::recorder;
 use crate::bus::audio_bus::{AudioBus, AudioBusReader, Frame};
 use crate::bus::event_bus::{Consumer, Event, EventBus};
+use crate::commands::service::CommandService;
+use crate::commands::Outcome;
 use crate::hotword::WakeWordTracker;
 use crate::pipeline::vad::{Transition, VoiceActivityTracker};
 use crate::pipeline::{Policy, TriggerMode};
@@ -122,6 +124,23 @@ impl Consumer for ProtocolConsumer {
                 *started_at,
                 *ended_at,
             ),
+            Event::Command {
+                name,
+                slots,
+                text,
+                via,
+                shape,
+                trial,
+            } => self.writer.command(name, slots, text, via, shape, *trial),
+            Event::CommandUnmatched {
+                text,
+                reason,
+                detail,
+                shape,
+                trial,
+            } => self
+                .writer
+                .command_unmatched(text, reason, detail, shape, *trial),
             // Not in the protocol. A consumer ignoring an event it has no
             // use for is normal; the bus does not need to know who wants
             // what.
@@ -150,9 +169,39 @@ struct Turn {
     /// indicator at all.
     collecting: bool,
     /// Bumped on every arm/disarm so a segment in flight can tell it has
-    /// been superseded. AD-11's `drop_stale`.
+    /// been superseded. AD-11's `drop_stale`. A command turn bumps it too,
+    /// so its id is its own and the sink can recognise its result.
     generation: u64,
+    /// The host asked for a command turn now (`try`). Taken by the
+    /// segmenter the next time nothing is collecting.
+    try_pending: bool,
+    /// The most recent command turn's id and whether it is a trial. The
+    /// sink routes a result with this id to the matcher instead of
+    /// publishing it as a transcript (AD-26).
+    command: Option<(TurnId, bool)>,
 }
+
+/// A command turn's transcript, on its way to the matcher.
+struct CommandJob {
+    text: String,
+    trial: bool,
+}
+
+/// Command turns: how long to wait, and when they end.
+///
+/// **Their own boundary, not the trigger's.** A command turn is opened by
+/// the command word or `try` in any trigger mode — under `hold` nobody
+/// will release a key to close it — so it always closes on silence, on
+/// its own counter rather than the tracker's edge, whose threshold the
+/// trigger mode chose for dictation.
+const COMMAND_SILENCE_FRAMES: usize = 12; // 960 ms: a breath, not a thought
+const COMMAND_WAIT_FRAMES: usize = 50; // 4 s to start speaking
+const COMMAND_MAX_FRAMES: usize = 125; // 10 s: commands are short
+/// Speech frames needed before a command turn counts as started, and the
+/// grace after opening during which speech does not count — the tail of
+/// the wake word itself is still in the detector when the turn opens.
+const COMMAND_SPEECH_FRAMES: usize = 3;
+const COMMAND_GRACE_FRAMES: usize = 4;
 
 /// Turns engine results into protocol events.
 ///
@@ -163,6 +212,8 @@ struct EventSink {
     events: Arc<EventBus>,
     turn: Arc<Mutex<Turn>>,
     policy: Policy,
+    /// To the command thread, when commands are on.
+    commands: Option<std::sync::mpsc::Sender<CommandJob>>,
 }
 
 impl TranscriptSink for EventSink {
@@ -177,10 +228,47 @@ impl TranscriptSink for EventSink {
     }
 
     fn complete(&self, turn: TurnId, result: Result<Transcription, String>, seconds: f32) {
-        let (generation, collecting) = {
+        let (generation, collecting, command) = {
             let state = self.turn.lock().unwrap_or_else(|e| e.into_inner());
-            (state.generation, state.collecting)
+            (state.generation, state.collecting, state.command)
         };
+
+        // A command turn's text goes to the matcher and nowhere else — in
+        // particular not into a `transcript`, which a dictation host types.
+        if let (Some((id, trial)), Some(commands)) = (command, &self.commands) {
+            if id == turn {
+                match result {
+                    Ok(decoded) if decoded.is_speech(self.policy.min_confidence) => {
+                        let job = CommandJob {
+                            text: decoded.text,
+                            trial,
+                        };
+                        // The command thread publishes the closing state
+                        // after the result, so the indicator closes on the
+                        // answer rather than before it.
+                        if commands.send(job).is_ok() {
+                            return;
+                        }
+                    }
+                    Ok(decoded) => self.events.publish(Event::CommandUnmatched {
+                        text: decoded.text,
+                        reason: "no_speech",
+                        detail: "nothing was said".into(),
+                        shape: String::new(),
+                        trial,
+                    }),
+                    Err(message) => self
+                        .events
+                        .publish(Event::TranscriptionFailed { message, seconds }),
+                }
+                if !collecting {
+                    self.events.publish(Event::State {
+                        pattern: self.policy.mode.idle_pattern().into(),
+                    });
+                }
+                return;
+            }
+        }
 
         let stale = generation != turn;
         if stale {
@@ -247,6 +335,7 @@ pub fn run(
     policy: Policy,
     zmq_endpoint: Option<&str>,
     spatial: Option<SpatialInput>,
+    commands: Option<Arc<CommandService>>,
 ) -> Result<(), String> {
     let writer = Arc::new(EventWriter::new());
 
@@ -269,6 +358,37 @@ pub fn run(
 
     let turn = Arc::new(Mutex::new(Turn::default()));
 
+    // Command turns resolve on their own thread: matching is microseconds,
+    // but the LLM fallback is a network call, and holding the decode worker
+    // for it would stall the next dictation turn behind a command.
+    let command_tx = match &commands {
+        Some(service) => {
+            eprintln!("commands: {}", service.summary());
+            let (tx, rx) = std::sync::mpsc::channel::<CommandJob>();
+            let service = Arc::clone(service);
+            let events = Arc::clone(&events);
+            let turn = Arc::clone(&turn);
+            let idle = policy.mode.idle_pattern();
+            std::thread::Builder::new()
+                .name("commands".into())
+                .spawn(move || {
+                    for job in rx {
+                        resolve_command(&service, &events, job);
+                        let collecting = turn.lock().unwrap_or_else(|e| e.into_inner()).collecting;
+                        if !collecting {
+                            events.publish(Event::State {
+                                pattern: idle.into(),
+                            });
+                        }
+                    }
+                })
+                .map_err(|e| format!("could not spawn the command thread: {e}"))?;
+            Some(tx)
+        }
+        None => None,
+    };
+    let command_word = commands.as_ref().and_then(|s| s.word().map(str::to_string));
+
     // Built before connecting: an engine that cannot start — a missing
     // model, a URL with no key — should report an error the host can
     // show, not leave Raneen's accept() waiting on a helper that is about
@@ -282,6 +402,7 @@ pub fn run(
             events: Arc::clone(&events),
             turn: Arc::clone(&turn),
             policy: policy.clone(),
+            commands: command_tx,
         }),
     )?;
 
@@ -544,6 +665,26 @@ pub fn run(
         ))
     };
 
+    // A command word that is not loaded would never fire, and the user
+    // would conclude commands are broken rather than misconfigured.
+    if let Some(word) = &command_word {
+        let loaded = wake_word.as_ref().map(|w| w.names()).unwrap_or_default();
+        if !loaded.contains(&word.as_str()) {
+            return Err(format!(
+                "--command-word {word} is not one of the loaded wake words ({}); add \
+                 --wake-word <path to {word}_v0.1.onnx>",
+                if loaded.is_empty() {
+                    "none".to_string()
+                } else {
+                    loaded.join(", ")
+                }
+            ));
+        }
+    }
+    let command_trigger = commands.as_ref().map(|_| CommandTrigger {
+        word: command_word.clone(),
+    });
+
     // Segmentation, on its own cursor.
     let segmenter = {
         let turn = Arc::clone(&turn);
@@ -562,12 +703,18 @@ pub fn run(
                     stt,
                     policy,
                     wake_word,
+                    command_trigger,
                 )
             })
             .map_err(|e| format!("could not spawn the segment thread: {e}"))?
     };
 
     writer.ready(stt.name(), &model_label, ready_spatial.as_ref());
+    // After `ready`, so the host is listening. A broken commands file is
+    // said out loud once; dictation carries on regardless.
+    if let Some(error) = commands.as_ref().and_then(|s| s.load_error()) {
+        writer.error(&format!("the commands file did not load: {error}"));
+    }
 
     // After `ready`, which is the first line a host may see. Its cursor
     // has existed since before ingest, so starting late loses no audio —
@@ -603,7 +750,14 @@ pub fn run(
         if line.is_empty() {
             continue;
         }
-        if !handle(line, &writer, &turn, &events, &speaker_tx) {
+        if !handle(
+            line,
+            &writer,
+            &turn,
+            &events,
+            &speaker_tx,
+            commands.as_deref(),
+        ) {
             break;
         }
     }
@@ -660,6 +814,7 @@ fn handle(
     turn: &Mutex<Turn>,
     events: &EventBus,
     speakers: &std::sync::mpsc::Sender<crate::speaker::consumer::SpeakerCommand>,
+    commands: Option<&CommandService>,
 ) -> bool {
     let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
         writer.error("malformed JSON");
@@ -744,6 +899,48 @@ fn handle(
             ),
             _ => writer.error("forget wants a non-empty 'speaker' field"),
         },
+        // --- commands (AD-26) ---
+        //
+        // `try` opens one command turn now, with no wake word: the Try
+        // screen's "say it and see what it matches". Its result carries
+        // `trial: true`, which a host must never act on.
+        "try" | "commands" | "teach" | "unlearn" if commands.is_none() => {
+            writer.error("commands are not enabled (see --commands)");
+        }
+        "try" => {
+            turn.lock().unwrap_or_else(|e| e.into_inner()).try_pending = true;
+        }
+        "commands" => {
+            if let Some(service) = commands {
+                writer.commands(service.listing());
+            }
+        }
+        // "That sentence means this command": the shape is learned, so the
+        // next time it — or any sentence of the same shape — matches.
+        "teach" => {
+            let command = value.get("command").and_then(|v| v.as_str());
+            let text = value.get("text").and_then(|v| v.as_str());
+            match (commands, command, text) {
+                (Some(service), Some(command), Some(text)) => match service.teach(command, text) {
+                    Ok(_) => writer.commands(service.listing()),
+                    Err(e) => writer.error(&format!("teach: {e}")),
+                },
+                _ => writer.error("teach wants 'command' and 'text' fields"),
+            }
+        }
+        "unlearn" => {
+            let command = value.get("command").and_then(|v| v.as_str());
+            let phrase = value.get("phrase").and_then(|v| v.as_str());
+            match (commands, command, phrase) {
+                (Some(service), Some(command), Some(phrase)) => {
+                    match service.unlearn(command, phrase) {
+                        Ok(()) => writer.commands(service.listing()),
+                        Err(e) => writer.error(&format!("unlearn: {e}")),
+                    }
+                }
+                _ => writer.error("unlearn wants 'command' and 'phrase' fields"),
+            }
+        }
         "quit" => return false,
         other => {
             // Answered rather than ignored, so a host built against a
@@ -798,6 +995,54 @@ fn set_armed(turn: &Mutex<Turn>, events: &EventBus, armed: bool) {
     }
 }
 
+/// One command turn's transcript → `command` or `command_unmatched`.
+fn resolve_command(service: &CommandService, events: &EventBus, job: CommandJob) {
+    match service.resolve(&job.text) {
+        Outcome::Matched(m) => {
+            eprintln!(
+                "command: {} {} ({}, {:?})",
+                m.command,
+                m.slots_json(),
+                m.via.as_str(),
+                job.text
+            );
+            events.publish(Event::Command {
+                name: m.command.clone(),
+                slots: m.slots_json(),
+                text: job.text,
+                via: m.via.as_str(),
+                shape: m.shape,
+                trial: job.trial,
+            });
+        }
+        Outcome::Unmatched { shape, reason } => {
+            eprintln!("command: none for {:?} — {}", job.text, reason.describe());
+            events.publish(Event::CommandUnmatched {
+                text: job.text,
+                reason: reason.code(),
+                detail: reason.describe(),
+                shape,
+                trial: job.trial,
+            });
+        }
+    }
+}
+
+/// What the segmenter needs to open command turns.
+struct CommandTrigger {
+    /// The wake word that opens one; `None` leaves only `try`.
+    word: Option<String>,
+}
+
+/// The segmenter's view of an open command turn.
+#[derive(Default)]
+struct CommandTurn {
+    trial: bool,
+    frames: usize,
+    speech: usize,
+    quiet: usize,
+}
+
 /// Drain a socket into a bus. Deliberately the only thing it does.
 fn ingest(
     mut stream: UnixStream,
@@ -829,6 +1074,7 @@ fn ingest(
 /// Reads from its own cursor, so it competes with nobody. Holds only the
 /// pre-roll window — the turn's audio belongs to the engine the moment
 /// the turn opens.
+#[allow(clippy::too_many_arguments)]
 fn segment(
     cursor: &mut AudioBusReader,
     turn: Arc<Mutex<Turn>>,
@@ -837,6 +1083,7 @@ fn segment(
     stt: Arc<dyn Stt>,
     policy: Policy,
     mut wake_word: Option<WakeWordTracker>,
+    commands: Option<CommandTrigger>,
 ) {
     let detector = crate::pipeline::vad::build(policy.detector);
     let mut tracker = VoiceActivityTracker::new(detector, policy.silence_frames);
@@ -865,6 +1112,8 @@ fn segment(
     let mut collecting = false;
     let mut collected = 0usize;
     let mut generation = 0u64;
+    // Set while the open turn is a command turn (AD-26).
+    let mut command_turn: Option<CommandTurn> = None;
 
     while running.load(Ordering::Relaxed) {
         // A timeout is not a reason to skip the turn logic.
@@ -959,7 +1208,61 @@ fn segment(
             TriggerMode::WakeWord => wake_fired.clone(),
         };
 
-        if open_source.is_some() && !collecting {
+        // --- a command turn: the command word, or the host's `try` ---
+        //
+        // Checked before the dictation trigger so the command word wins
+        // when it is also a `--trigger wakeword` word: one word, one turn.
+        //
+        // Under `hold`, a held key is someone dictating on purpose, so the
+        // command word does not interrupt it. Where the VAD owns the
+        // boundary, the wake word's own speech has already opened a
+        // dictation turn by the time it is recognised; that turn holds
+        // nothing but the wake word, so it is dropped and the command turn
+        // takes over.
+        let command_open: Option<bool> = match &commands {
+            Some(trigger) if command_turn.is_none() => {
+                let word_fired = trigger.word.is_some() && wake_fired == trigger.word;
+                if word_fired && (!collecting || policy.mode.vad_owns_boundaries()) {
+                    Some(false)
+                } else if !collecting {
+                    let mut state = turn.lock().unwrap_or_else(|e| e.into_inner());
+                    std::mem::take(&mut state.try_pending).then_some(true)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+
+        if let Some(trial) = command_open {
+            if collecting {
+                stt.cancel();
+            }
+            let id = {
+                let mut state = turn.lock().unwrap_or_else(|e| e.into_inner());
+                state.generation += 1;
+                state.command = Some((state.generation, trial));
+                state.collecting = true;
+                state.generation
+            };
+            generation = id;
+            collecting = true;
+            command_turn = Some(CommandTurn {
+                trial,
+                ..CommandTurn::default()
+            });
+            stt.begin_turn(generation);
+            collected = pre_roll.len();
+            if !pre_roll.is_empty() {
+                stt.push(&pre_roll);
+                pre_roll.clear();
+            }
+            // Under every trigger, `hold` included: the host has to show
+            // that it is listening for a command.
+            events.publish(Event::State {
+                pattern: "listen".into(),
+            });
+        } else if open_source.is_some() && !collecting {
             collecting = true;
             generation = current_generation;
             turn.lock().unwrap_or_else(|e| e.into_inner()).collecting = true;
@@ -1006,6 +1309,52 @@ fn segment(
             // Idle: keep only enough history to serve as pre-roll.
             if pre_roll.len() > pre_roll_samples {
                 pre_roll.drain(..pre_roll.len() - pre_roll_samples);
+            }
+            continue;
+        }
+
+        // --- should a command turn close? ---
+        if let Some(command) = command_turn.as_mut() {
+            if frame.is_some() {
+                command.frames += 1;
+                let speaking = tracker.is_active() && tracker.silence_run() == 0;
+                if speaking && command.frames > COMMAND_GRACE_FRAMES {
+                    command.speech += 1;
+                    command.quiet = 0;
+                } else if !speaking && command.speech >= COMMAND_SPEECH_FRAMES {
+                    command.quiet += 1;
+                }
+            }
+            let started = command.speech >= COMMAND_SPEECH_FRAMES;
+            let finished = started && command.quiet >= COMMAND_SILENCE_FRAMES;
+            let too_long = command.frames >= COMMAND_MAX_FRAMES;
+            let nobody_spoke = !started && command.frames >= COMMAND_WAIT_FRAMES;
+            if !(finished || too_long || nobody_spoke) {
+                continue;
+            }
+            let trial = command.trial;
+            command_turn = None;
+            collecting = false;
+            turn.lock().unwrap_or_else(|e| e.into_inner()).collecting = false;
+            if nobody_spoke {
+                // Nothing to transcribe. Said, so the Try screen can say
+                // "I heard nothing" and the indicator closes.
+                stt.cancel();
+                events.publish(Event::CommandUnmatched {
+                    text: String::new(),
+                    reason: "no_speech",
+                    detail: "nothing was said after the command word".into(),
+                    shape: String::new(),
+                    trial,
+                });
+                events.publish(Event::State {
+                    pattern: policy.mode.idle_pattern().into(),
+                });
+            } else {
+                events.publish(Event::State {
+                    pattern: "think".into(),
+                });
+                stt.end_turn();
             }
             continue;
         }
