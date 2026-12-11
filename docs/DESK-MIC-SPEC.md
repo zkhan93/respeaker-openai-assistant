@@ -1,6 +1,6 @@
 # Desk Mic — Design Spec
 
-**Status:** proposed 2026-12-05. Nothing built. The decision is `AD-25`; where the
+**Status:** proposed 2026-12-05. **Superseded 2026-12-11 by netcam**, which shares the Pi's mic as a system input — see the update at the end of `AD-25`. Kept for its reasoning. The decision is `AD-25`; where the
 two differ, `DECISIONS.md` wins, and once a wire format lands it moves to
 `protocol/README.md`, which then wins over both.
 **Created:** 2026-12-05

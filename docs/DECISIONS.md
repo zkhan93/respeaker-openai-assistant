@@ -1911,6 +1911,29 @@ platform layer owns.
 reversed); reusing the gated `b"audio"` topic (no silence, so turns never end);
 a thin client per desktop with the Pi transcribing (above).
 
+**Update 2026-12-11 — built one layer lower, by netcam, and Raneen builds none of
+it.** The separate `netcam` project (~/repos/netcam) already shares the Pi's
+microphone as an *ordinary system input*: a PipeWire source "netcam mic" on Linux and
+a Core Audio plug-in on the Mac, uncompressed L16 over RTP, ~15 ms Pi → app on home
+Wi-Fi, with a jitter buffer and clock-following resampling. It can send any ALSA
+device, the ReSpeaker included (`netcam send --mic hw:CARD=seeed4micvoicec,DEV=0`).
+
+That is this decision's own rule taken one step further: the desk mic was always
+going to be "a microphone the shell can pick", and now it is one the *operating
+system* can pick, so every shell gets it with no code — selecting "netcam mic" in the
+Microphone pane is the whole feature (`docs/SHELL-LAYOUT.md`). The `b"pcm"` topic,
+the shell-side ZeroMQ source, CurveZMQ keys and the fallback logic in
+`DESK-MIC-SPEC.md` are therefore **not being built**. Kept here because the
+reasoning still holds if netcam is ever not an option: transcription stays on each
+desktop, and the core never opens network audio.
+
+What carries over unchanged: §4's wake-word arbitration. With one stream reaching
+several machines, all of them hear the command word (AD-26); harmless for the KVM
+switch, which acts only where the devices are, and an open question for commands
+that act locally (volume, lock) once a second machine runs commands. The privacy
+posture moves to netcam too: it streams the room continuously while `netcam mic`
+runs, in plain RTP on the LAN.
+
 ### AD-26 — Voice commands: shapes first, an LLM only as a learned fallback
 
 **Date:** 2026-12-08. **Status:** v1 built — core and Linux shell; macOS next.
